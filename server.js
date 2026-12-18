@@ -83,7 +83,7 @@ const S = {
   countdownSec: 15,
   alwaysOpen: true,
   botOn: true,
-  botAmount: 1,
+  botAmount: 0.1,
   botUnlimited: true,
   hist: [],
   played: 0
