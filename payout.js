@@ -10,17 +10,36 @@ export function parseAddress(a) {
   }
 }
 export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
-  const kp = await mnemonicToPrivateKey(mnemonic.trim().split(/\s+/));
+  const words = mnemonic.trim().split(/\s+/).filter(Boolean);
+  const kp = await mnemonicToPrivateKey(words);
   const target = Address.parse(treasury);
   let wallet = null;
-  for (const W of [WalletContractV5R1, WalletContractV4, WalletContractV3R2]) {
-    const w = W.create({ workchain: 0, publicKey: kp.publicKey });
-    if (w.address.equals(target)) {
-      wallet = w;
-      break;
+
+  const v5Ids = [698983191, 2147483409, 0, 1, 2, 3, 4, 5];
+  for (const walletId of v5Ids) {
+    try {
+      const w = WalletContractV5R1.create({ workchain: 0, publicKey: kp.publicKey, walletId });
+      if (w.address.equals(target)) {
+        wallet = w;
+        break;
+      }
+    } catch {}
+  }
+
+  if (!wallet) {
+    for (const W of [WalletContractV4, WalletContractV3R2]) {
+      try {
+        const w = W.create({ workchain: 0, publicKey: kp.publicKey });
+        if (w.address.equals(target)) {
+          wallet = w;
+          break;
+        }
+      } catch {}
     }
   }
+
   if (!wallet) throw new Error("TREASURY_MNEMONIC does not belong to TREASURY_ADDRESS");
+
   const H = { "content-type": "application/json" };
   if (apiKey) H.Authorization = `Bearer ${apiKey}`;
   const get = async (p) => {
@@ -51,8 +70,7 @@ export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
       await sleep(2e3);
       try {
         if (await seqno() > sq) return { confirmed: true, seqno: sq };
-      } catch {
-      }
+      } catch {}
     }
     return { confirmed: false, seqno: sq };
   }
