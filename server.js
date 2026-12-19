@@ -41,6 +41,9 @@ function loadDB() {
   db.eventHistory ||= [];
   db.config ||= { commissionArena: 5, arenaMinBet: 0.01, arenaMaxBet: 50 };
   db.config.withdrawOpen ??= true;
+  db.config.botEnabled ??= true;
+  db.config.botAmount ??= 0.01;
+  db.config.botUnlimited ??= true;
   db.config.withdrawMin ??= Number(process.env.MIN_WITHDRAW || 0.5);
   db.config.withdrawMax ??= 1e3;
   return db;
@@ -66,6 +69,7 @@ const SPIN_MS = Number(process.env.SPIN_MS || 22e3);
 const RESULT_MS = Number(process.env.RESULT_MS || 6e3);
 const MAX_ENTRIES = 50;
 const BOT = "bot_0";
+const BOT_CFG = loadDB().config;
 const S = {
   phase: "WAITING",
   roundNo: 1,
@@ -80,9 +84,9 @@ const S = {
   timers: [],
   countdownSec: 15,
   alwaysOpen: true,
-  botOn: true,
-  botAmount: 0.01,
-  botUnlimited: true,
+  botOn: BOT_CFG.botEnabled !== false,
+  botAmount: Number(BOT_CFG.botAmount) || 0.01,
+  botUnlimited: BOT_CFG.botUnlimited !== false,
   hist: [],
   played: 0
 };
@@ -676,11 +680,16 @@ app.post("/api/admin/arena/settings", authAdmin, (req, res) => {
     const sec = Math.round(Number(d.countdownSeconds));
     if (sec >= 5 && sec <= 3600) S.countdownSec = sec;
   }
-  if (d.botEnabled != null) S.botOn = !!d.botEnabled;
-  if (d.botAmount != null) S.botAmount = Number(d.botAmount) || 0.01;
-  if (d.botUnlimited != null) S.botUnlimited = !!d.botUnlimited;
   if (d.alwaysOpen != null) S.alwaysOpen = !!d.alwaysOpen;
   const db = loadDB();
+  if (d.botEnabled != null) S.botOn = db.config.botEnabled = !!d.botEnabled;
+  if (d.botAmount != null) {
+    const amount = Number(d.botAmount);
+    if (!Number.isFinite(amount) || amount < 0.01 || amount > 1e5)
+      return res.status(400).json({ error: "Invalid bot amount" });
+    S.botAmount = db.config.botAmount = amount;
+  }
+  if (d.botUnlimited != null) S.botUnlimited = db.config.botUnlimited = !!d.botUnlimited;
   if (d.commissionArena != null) db.config.commissionArena = Number(d.commissionArena);
   if (d.arenaMinBet != null) db.config.arenaMinBet = Math.max(0.01, Number(d.arenaMinBet));
   if (d.arenaMaxBet != null) db.config.arenaMaxBet = Number(d.arenaMaxBet);
@@ -737,6 +746,8 @@ app.get("/api/admin/dashboard", authAdmin, (req, res) => {
       arenaMinBet: db.config.arenaMinBet,
       arenaMaxBet: db.config.arenaMaxBet,
       countdownSec: S.countdownSec,
+      botEnabled: S.botOn,
+      botAmount: S.botAmount,
       withdrawOpen: db.config.withdrawOpen,
       withdrawMin: db.config.withdrawMin,
       withdrawMax: db.config.withdrawMax,
