@@ -68,10 +68,8 @@ const MAX_ENTRIES = 50;
 const BOT = "bot_0";
 const S = {
   phase: "WAITING",
-  // WAITING | COUNTDOWN | SPINNING | RESULT
   roundNo: 1,
   entries: [],
-  // { uid, name, stake (GRAM), photo }
   seed: "",
   seedHash: "",
   countdownEndsAt: 0,
@@ -112,7 +110,7 @@ function feePct() {
   return Math.min(50, Math.max(0, Number(db.config.commissionArena ?? 5)));
 }
 function minBet() {
-  return Math.max(0.1, Number(loadDB().config.arenaMinBet) || 0.01);
+  return Math.max(0.01, Number(loadDB().config.arenaMinBet) || 0.01);
 }
 function maxBet() {
   return Number(loadDB().config.arenaMaxBet) || 50;
@@ -289,29 +287,8 @@ function join(userId, name, amount, photo) {
   if ((cur?.stake || 0) + amt > max)
     throw Object.assign(new Error(`Max bet ${max}`), { status: 400 });
   move(userId, -amt, "arena_bet");
-  if (cur) cur.stake += amt;
-  else {
-    const shapes = ["circle", "square", "triangle", "diamond", "hex", "star", "pentagon", "cross"];
-    S.entries.push({
-      uid: userId,
-      name: name || userId,
-      stake: amt,
-      photo: photo || null,
-      shape: shapes[S.entries.length % shapes.length]
-    });
-  }
-  maybeBot();
-  if (S.phase === "WAITING" && S.entries.length >= 2) startCountdown();
-  return view();
-}
-function leave(userId) {
-  if (S.phase === "SPINNING" || S.phase === "RESULT")
-    throw Object.assign(new Error("Frozen"), { status: 400 });
-  const e = S.entries.find((x) => x.uid === userId);
-  if (!e) throw Object.assign(new Error("No stake"), { status: 400 });
-  move(userId, e.stake, "arena_refund");
-  S.entries = S.entries.filter((x) => x !== e);
-  if (S.phase === "COUNTDOWN" && S.entries.length < 2) backToWaiting();
+  if (cur) cur.
+    if (S.phase === "COUNTDOWN" && S.entries.length < 2) backToWaiting();
   return view();
 }
 setInterval(() => {
@@ -325,6 +302,9 @@ const TREASURY = process.env.TREASURY_ADDRESS || "UQBeNBFJhEYQ25bg-P-RWj1Eda1D7P
 const ADMIN_SECRET = process.env.ADMIN_SECRET || "change-me";
 const TONAPI = process.env.TONAPI_URL || "https://tonapi.io/v2";
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
+const MINIAPP_URL = process.env.MINIAPP_URL || "https://alirezapn10-lang.github.io/espalls-arena1/";
+const CHANNEL_URL = process.env.CHANNEL_URL || "https://t.me/";
+const SUPPORT_URL = process.env.SUPPORT_URL || "https://t.me/";
 const ALLOW_INSECURE = process.env.ALLOW_INSECURE === "1";
 const MIN_DEPOSIT = Number(process.env.MIN_DEPOSIT || 0.1);
 function verifyInitData(init) {
@@ -333,7 +313,7 @@ function verifyInitData(init) {
   const hash = p.get("hash");
   if (!hash) return null;
   p.delete("hash");
-  const str = [...p.entries()].sort(([a], [b]) => a < b ? -1 : 1).map(([k, v]) => `${k}=${v}`).join("\n");
+  const str = [...p.entries()].sort(([a], [b]) => a < b ? -1 : 1).map(([k, v]) => `\( {k}= \){v}`).join("\n");
   const secret = crypto.createHmac("sha256", "WebAppData").update(BOT_TOKEN).digest();
   const calc = crypto.createHmac("sha256", secret).update(str).digest("hex");
   if (calc.length !== hash.length || !crypto.timingSafeEqual(Buffer.from(calc), Buffer.from(hash))) return null;
@@ -420,7 +400,7 @@ function finishEvent() {
     ev.result = { qualified: q.length, drawn: true, winner: win, drawnAt: now() };
   } else ev.result = { qualified: q.length, drawn: false, drawnAt: now() };
   saveDB(db);
-  note("event", ev.result.drawn ? `🎁 Launch event finished: ${q.length} players reached ${ev.minRounds}+ rounds. Lottery winner: ${ev.result.winner.name} (${ev.result.winner.uid}), ${ev.result.winner.rounds} rounds, ${ev.result.winner.wagered} GRAM played.` : `🎁 Launch event finished: only ${q.length} players reached ${ev.minRounds}+ rounds (need ${ev.lotteryMin} for the lottery). No draw was made.`);
+  note("event", ev.result.drawn ? `🎁 Launch event finished: ${q.length} players reached ${ev.minRounds}+ rounds. Lottery winner: \( {ev.result.winner.name} ( \){ev.result.winner.uid}), ${ev.result.winner.rounds} rounds, ${ev.result.winner.wagered} GRAM played.` : `🎁 Launch event finished: only ${q.length} players reached ${ev.minRounds}+ rounds (need ${ev.lotteryMin} for the lottery). No draw was made.`);
 }
 function housekeeping() {
   try {
@@ -430,7 +410,7 @@ function housekeeping() {
         const top3 = rankTop(db.lb[m], 3);
         db.lbClosed[m] = { month: m, top3, closedAt: now() };
         saveDB(db);
-        note("leaderboard", `🏆 Leaderboard ${m} finished. ` + (top3.map((t) => `#${t.rank} ${t.name} (${t.uid}) ${t.pts} pts`).join(" | ") || "no players"));
+        note("leaderboard", `🏆 Leaderboard \( {m} finished. ` + (top3.map((t) => `# \){t.rank} \( {t.name} ( \){t.uid}) ${t.pts} pts`).join(" | ") || "no players"));
       }
     }
     if (db.event && db.event.status === "running" && now() >= db.event.endsAt) finishEvent();
@@ -526,7 +506,7 @@ async function scanDeposits() {
   try {
     const headers = {};
     if (process.env.TONAPI_KEY) headers.Authorization = `Bearer ${process.env.TONAPI_KEY}`;
-    const r = await fetch(`${TONAPI}/blockchain/accounts/${TREASURY}/transactions?limit=100`, { headers });
+    const r = await fetch(`\( {TONAPI}/blockchain/accounts/ \){TREASURY}/transactions?limit=100`, { headers });
     if (!r.ok) throw new Error("tonapi " + r.status);
     const txs = ((await r.json()).transactions || []).slice().reverse();
     const db = loadDB();
@@ -536,9 +516,10 @@ async function scanDeposits() {
       if (!hash || db.processedTx[hash]) continue;
       const m = tx.in_msg;
       if (!m || !m.source) continue;
-      if (tx.success === false || tx.aborted || m.bounced) continue;
+      if (m.bounced) continue;
       const nano = BigInt(m.value || 0);
       if (nano <= 0n) continue;
+      if (tx.success === false && !tx.aborted) continue;
       const ton = Number(nano) / 1e9;
       const text = String(m.decoded_body?.text || m.message || "").trim().toUpperCase();
       const owner = (text.match(/[A-Z0-9]{4,8}/g) || []).map((t) => db.depositCodes[t]?.userId).find(Boolean);
@@ -673,7 +654,7 @@ app.post("/api/admin/arena/settings", authAdmin, (req, res) => {
     if (sec >= 5 && sec <= 3600) S.countdownSec = sec;
   }
   if (d.botEnabled != null) S.botOn = !!d.botEnabled;
-  if (d.botAmount != null) S.botAmount = Number(d.botAmount) || 1;
+  if (d.botAmount != null) S.botAmount = Number(d.botAmount) || 0.01;
   if (d.botUnlimited != null) S.botUnlimited = !!d.botUnlimited;
   if (d.alwaysOpen != null) S.alwaysOpen = !!d.alwaysOpen;
   const db = loadDB();
@@ -685,10 +666,43 @@ app.post("/api/admin/arena/settings", authAdmin, (req, res) => {
   res.json({ ok: true, state: view() });
 });
 app.post("/api/admin/credit", authAdmin, (req, res) => {
-  const { userId, amount } = req.body || {};
+  let { userId, amount } = req.body || {};
   if (!userId || !Number.isFinite(Number(amount))) return res.status(400).json({ error: "bad" });
-  move(userId, Number(amount), "admin_credit");
-  res.json({ ok: true, balance: balanceOf(userId) });
+  userId = String(userId).trim();
+  if (/^\d+$/.test(userId)) userId = "tg_" + userId;
+  if (!userId.startsWith("tg_")) userId = "tg_" + userId;
+  const amt = Number(amount);
+  try {
+    move(userId, amt, amt >= 0 ? "admin_credit" : "admin_debit");
+    res.json({ ok: true, userId, balance: balanceOf(userId) });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+app.post("/api/admin/bonus", authAdmin, (req, res) => {
+  const amount = Number(req.body?.amount);
+  if (!(amount > 0)) return res.status(400).json({ error: "amount must be > 0" });
+  const db = loadDB();
+  const ids = new Set([...Object.keys(db.balances || {}), ...Object.keys(db.users || {})]);
+  let n = 0;
+  for (const uid of ids) {
+    if (!String(uid).startsWith("tg_")) continue;
+    db.balances[uid] = +((db.balances[uid] || 0) + amount).toFixed(9);
+    n++;
+  }
+  saveDB(db);
+  note("bonus", `بونوس همگانی ${amount} به ${n} کاربر`);
+  res.json({ ok: true, users: n, amount });
+});
+app.get("/api/admin/users", authAdmin, (req, res) => {
+  const db = loadDB();
+  const items = Object.keys(db.users || {}).map((uid) => ({
+    userId: uid,
+    name: db.users[uid]?.name || uid,
+    balance: db.balances[uid] || 0,
+    depositCode: db.users[uid]?.depositCode || null
+  })).sort((a, b) => b.balance - a.balance).slice(0, 200);
+  res.json({ items, unmatched: (db.unmatched || []).slice(-30).reverse() });
 });
 app.get("/api/admin/dashboard", authAdmin, (req, res) => {
   const db = loadDB(), ev = db.event, m = req.query.month && db.lb[req.query.month] ? req.query.month : monthKey();
@@ -790,16 +804,70 @@ app.post("/api/admin/withdraws/:id", authAdmin, (req, res) => {
   } else if (a === "refund" && ["pending", "failed", "check"].includes(w.status)) {
     db.balances[w.userId] = +((db.balances[w.userId] || 0) + w.amount).toFixed(9);
     w.status = "refunded";
-  } else return res.status(400).json({ error: "action not allowed in status " + w.status });
+    } else return res.status(400).json({ error: "action not allowed in status " + w.status });
   saveDB(db);
   res.json({ ok: true, item: w });
 });
 app.get("/api/admin/unmatched", authAdmin, (req, res) => res.json({ items: loadDB().unmatched.slice(-100).reverse() }));
+
+app.post("/telegram/webhook", express.json(), (req, res) => {
+  res.sendStatus(200);
+  try {
+    const msg = req.body?.message;
+    if (!msg?.chat?.id) return;
+    const text = String(msg.text || "");
+    if (!text.startsWith("/start") && !text.startsWith("/help")) return;
+    if (!BOT_TOKEN) return;
+    const name = msg.from?.first_name || "بازیکن";
+    const body = {
+      chat_id: msg.chat.id,
+      text: `سلام ${name} 👋\n\nبه ربات Espalls Arena خوش آمدید.\nبازی کن، جایزه بگیر و در لیدربرد رقابت کن.`,
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "🎮 شروع بازی", web_app: { url: MINIAPP_URL } }],
+          [{ text: "📢 کانال", url: CHANNEL_URL }, { text: "💬 پشتیبانی", url: SUPPORT_URL }]
+        ]
+      }
+    };
+    fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body)
+    }).catch(() => {});
+  } catch (e) {
+    console.error("tg webhook", e.message);
+  }
+});
+
+async function setupTelegram() {
+  if (!BOT_TOKEN) return;
+  let hook = process.env.WEBHOOK_URL || "";
+  if (!hook && process.env.RAILWAY_PUBLIC_DOMAIN) {
+    hook = `https://${process.env.RAILWAY_PUBLIC_DOMAIN}/telegram/webhook`;
+  }
+  if (!hook) {
+    console.warn("WEBHOOK_URL not set — set WEBHOOK_URL=https://YOUR-DOMAIN/telegram/webhook for welcome message");
+    return;
+  }
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/setWebhook`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: hook, allowed_updates: ["message"] })
+    });
+    const j = await r.json();
+    console.log("Telegram webhook", j.ok ? "OK " + hook : JSON.stringify(j));
+  } catch (e) {
+    console.error("setWebhook", e.message);
+  }
+}
+
 app.listen(PORT, () => {
   if (!BOT_TOKEN && !ALLOW_INSECURE) console.warn("WARNING: BOT_TOKEN is empty - every user request will be rejected (401)");
   setInterval(scanDeposits, 8e3);
   scanDeposits();
   initPayout().then(() => setInterval(processWithdraws, 1e4));
+  setupTelegram();
   ensureEvent();
   housekeeping();
   setInterval(housekeeping, 3e4);
