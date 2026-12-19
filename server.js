@@ -535,8 +535,8 @@ async function scanDeposits() {
       if (tx.success === false || tx.aborted) continue;
       const ton = Number(nano) / 1e9;
       const text = String(m.decoded_body?.text || m.message || m.comment || "").trim().toUpperCase();
-      const code = text.match(/[A-Z0-9]{6}/)?.[0] || "";
-      const owner = db.depositCodes[text]?.userId || db.depositCodes[code]?.userId;
+      const code = (text.match(/[A-Z0-9]{4,8}/g) || []).find((t) => db.depositCodes[t]);
+      const owner = db.depositCodes[text]?.userId || (code ? db.depositCodes[code].userId : null);
       if (!owner) {
         if (!db.unmatched.some((x) => x.hash === hash)) {
           const from = typeof m.source === "string" ? m.source : m.source.address;
