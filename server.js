@@ -313,7 +313,7 @@ app.use(express.json());
 const PORT = process.env.PORT || 3e3;
 const TREASURY = process.env.TREASURY_ADDRESS || "UQBeNBFJhEYQ25bg-P-RWj1Eda1D7PLEpo0SfBHPgXi9RCOv";
 const ADMIN_SECRET = process.env.ADMIN_SECRET || "change-me";
-const TONAPI = process.env.TONAPI_URL || "https://tonapi.io/v2";
+const TONAPI = (process.env.TONAPI_URL || "https://tonapi.io/v2").replace(/\/+$/, "");
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
 const MINIAPP_URL = process.env.MINIAPP_URL || "https://alirezapn10-lang.github.io/espalls-arena1/";
 const CHANNEL_URL = process.env.CHANNEL_URL || "https://t.me/";
@@ -326,7 +326,7 @@ function verifyInitData(init) {
   const hash = p.get("hash");
   if (!hash) return null;
   p.delete("hash");
-  const str = [...p.entries()].sort(([a], [b]) => a < b ? -1 : 1).map(([k, v]) => `\( {k}= \){v}`).join("\n");
+  const str = [...p.entries()].sort(([a], [b]) => a < b ? -1 : 1).map(([k, v]) => `${k}=${v}`).join("\n");
   const secret = crypto.createHmac("sha256", "WebAppData").update(BOT_TOKEN).digest();
   const calc = crypto.createHmac("sha256", secret).update(str).digest("hex");
   if (calc.length !== hash.length || !crypto.timingSafeEqual(Buffer.from(calc), Buffer.from(hash))) return null;
@@ -413,7 +413,7 @@ function finishEvent() {
     ev.result = { qualified: q.length, drawn: true, winner: win, drawnAt: now() };
   } else ev.result = { qualified: q.length, drawn: false, drawnAt: now() };
   saveDB(db);
-  note("event", ev.result.drawn ? `🎁 Launch event finished: ${q.length} players reached ${ev.minRounds}+ rounds. Lottery winner: \( {ev.result.winner.name} ( \){ev.result.winner.uid}), ${ev.result.winner.rounds} rounds, ${ev.result.winner.wagered} GRAM played.` : `🎁 Launch event finished: only ${q.length} players reached ${ev.minRounds}+ rounds (need ${ev.lotteryMin} for the lottery). No draw was made.`);
+  note("event", ev.result.drawn ? `🎁 Launch event finished: ${q.length} players reached ${ev.minRounds}+ rounds. Lottery winner: ${ev.result.winner.name} ( ${ev.result.winner.uid}), ${ev.result.winner.rounds} rounds, ${ev.result.winner.wagered} GRAM played.` : `🎁 Launch event finished: only ${q.length} players reached ${ev.minRounds}+ rounds (need ${ev.lotteryMin} for the lottery). No draw was made.`);
 }
 function housekeeping() {
   try {
@@ -423,7 +423,7 @@ function housekeeping() {
         const top3 = rankTop(db.lb[m], 3);
         db.lbClosed[m] = { month: m, top3, closedAt: now() };
         saveDB(db);
-        note("leaderboard", `🏆 Leaderboard \( {m} finished. ` + (top3.map((t) => `# \){t.rank} \( {t.name} ( \){t.uid}) ${t.pts} pts`).join(" | ") || "no players"));
+        note("leaderboard", `🏆 Leaderboard ${m} finished. ` + (top3.map((t) => `# ${t.rank} ${t.name} ( ${t.uid}) ${t.pts} pts`).join(" | ") || "no players"));
       }
     }
     if (db.event && db.event.status === "running" && now() >= db.event.endsAt) finishEvent();
@@ -519,26 +519,29 @@ async function scanDeposits() {
   try {
     const headers = {};
     if (process.env.TONAPI_KEY) headers.Authorization = `Bearer ${process.env.TONAPI_KEY}`;
-    const r = await fetch(`\( {TONAPI}/blockchain/accounts/ \){TREASURY}/transactions?limit=100`, { headers });
+    const r = await fetch(`${TONAPI}/blockchain/accounts/${encodeURIComponent(TREASURY)}/transactions?limit=100`, { headers });
     if (!r.ok) throw new Error("tonapi " + r.status);
     const txs = ((await r.json()).transactions || []).slice().reverse();
     const db = loadDB();
     const done = [];
     for (const tx of txs) {
-      const hash = tx.hash;
+      const hash = tx.hash || tx.transaction_id?.hash;
       if (!hash || db.processedTx[hash]) continue;
       const m = tx.in_msg;
       if (!m || !m.source) continue;
       if (m.bounced) continue;
       const nano = BigInt(m.value || 0);
       if (nano <= 0n) continue;
-      if (tx.success === false && !tx.aborted) continue;
+      if (tx.success === false || tx.aborted) continue;
       const ton = Number(nano) / 1e9;
-      const text = String(m.decoded_body?.text || m.message || "").trim().toUpperCase();
-      const owner = (text.match(/[A-Z0-9]{4,8}/g) || []).map((t) => db.depositCodes[t]?.userId).find(Boolean);
+      const text = String(m.decoded_body?.text || m.message || m.comment || "").trim().toUpperCase();
+      const code = text.match(/[A-Z0-9]{6}/)?.[0] || "";
+      const owner = db.depositCodes[text]?.userId || db.depositCodes[code]?.userId;
       if (!owner) {
-        db.processedTx[hash] = { unmatched: true, ton, at: now() };
-        db.unmatched.push({ hash, from: m.source.address, ton, comment: text, at: now() });
+        if (!db.unmatched.some((x) => x.hash === hash)) {
+          const from = typeof m.source === "string" ? m.source : m.source.address;
+          db.unmatched.push({ hash, from, ton, comment: text, at: now() });
+        }
         continue;
       }
       db.balances[owner] = +((db.balances[owner] || 0) + ton).toFixed(9);
