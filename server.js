@@ -534,7 +534,14 @@ async function scanDeposits() {
       if (nano <= 0n) continue;
       if (tx.success === false || tx.aborted) continue;
       const ton = Number(nano) / 1e9;
-      const text = String(m.decoded_body?.text || m.message || m.comment || "").trim().toUpperCase();
+      const decoded = m.decoded_body;
+      const text = [
+        typeof decoded === "string" ? decoded : "",
+        decoded?.text,
+        decoded?.comment,
+        m.message,
+        m.comment
+      ].filter((v) => typeof v === "string" && v.trim()).join(" ").trim().toUpperCase();
       const code = (text.match(/[A-Z0-9]{4,8}/g) || []).find((t) => db.depositCodes[t]);
       const owner = db.depositCodes[text]?.userId || (code ? db.depositCodes[code].userId : null);
       if (!owner) {
