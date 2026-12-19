@@ -287,9 +287,22 @@ function join(userId, name, amount, photo) {
   if ((cur?.stake || 0) + amt > max)
     throw Object.assign(new Error(`Max bet ${max}`), { status: 400 });
   move(userId, -amt, "arena_bet");
-  if (cur) cur.
-    if (S.phase === "COUNTDOWN" && S.entries.length < 2) backToWaiting();
-  return view();
+  if (cur) {
+  cur.stake += amt;
+  cur.name = name;
+  cur.photo = photo || cur.photo || null;
+} else {
+  S.entries.push({
+    uid: userId,
+    name,
+    stake: amt,
+    photo: photo || null,
+    shape: "circle"
+  });
+}
+if (S.phase === "WAITING" && S.entries.length >= 2) startCountdown();
+if (S.phase === "COUNTDOWN" && S.entries.length < 2) backToWaiting();
+return view();
 }
 setInterval(() => {
   if (S.phase === "WAITING" && S.entries.length === 0 && S.botOn) maybeBot();
