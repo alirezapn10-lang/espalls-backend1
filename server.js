@@ -22,7 +22,7 @@ function loadDB() {
       withdraws: [],
       depositCodes: {},
       arena_rounds: [],
-      config: { commissionArena: 5, arenaMinBet: 0.1, arenaMaxBet: 50 }
+      config: { commissionArena: 5, arenaMinBet: 0.01, arenaMaxBet: 50 }
     };
     fs.writeFileSync(DB_FILE, JSON.stringify(init, null, 2));
     return init;
@@ -39,7 +39,7 @@ function loadDB() {
   db.lbClosed ||= {};
   db.notes ||= [];
   db.eventHistory ||= [];
-  db.config ||= { commissionArena: 5, arenaMinBet: 0.1, arenaMaxBet: 50 };
+  db.config ||= { commissionArena: 5, arenaMinBet: 0.01, arenaMaxBet: 50 };
   db.config.withdrawOpen ??= true;
   db.config.withdrawMin ??= Number(process.env.MIN_WITHDRAW || 0.5);
   db.config.withdrawMax ??= 1e3;
@@ -83,7 +83,7 @@ const S = {
   countdownSec: 15,
   alwaysOpen: true,
   botOn: true,
-  botAmount: 0.1,
+  botAmount: 0.01,
   botUnlimited: true,
   hist: [],
   played: 0
@@ -112,7 +112,7 @@ function feePct() {
   return Math.min(50, Math.max(0, Number(db.config.commissionArena ?? 5)));
 }
 function minBet() {
-  return Math.max(0.1, Number(loadDB().config.arenaMinBet) || 0.1);
+  return Math.max(0.1, Number(loadDB().config.arenaMinBet) || 0.01);
 }
 function maxBet() {
   return Number(loadDB().config.arenaMaxBet) || 50;
@@ -678,7 +678,7 @@ app.post("/api/admin/arena/settings", authAdmin, (req, res) => {
   if (d.alwaysOpen != null) S.alwaysOpen = !!d.alwaysOpen;
   const db = loadDB();
   if (d.commissionArena != null) db.config.commissionArena = Number(d.commissionArena);
-  if (d.arenaMinBet != null) db.config.arenaMinBet = Math.max(0.1, Number(d.arenaMinBet));
+  if (d.arenaMinBet != null) db.config.arenaMinBet = Math.max(0.01, Number(d.arenaMinBet));
   if (d.arenaMaxBet != null) db.config.arenaMaxBet = Number(d.arenaMaxBet);
   saveDB(db);
   maybeBot();
@@ -738,7 +738,7 @@ app.post("/api/admin/config", authAdmin, (req, res) => {
     c[k] = x;
     return true;
   };
-  const ok = set("commissionArena", d.commissionArena, 0, 50) && set("arenaMinBet", d.arenaMinBet, 0.1, 1e5) && set("arenaMaxBet", d.arenaMaxBet, 0.01, 1e5) && set("withdrawMin", d.withdrawMin, 0.01, 1e9) && set("withdrawMax", d.withdrawMax, 0.01, 1e9);
+  const ok = set("commissionArena", d.commissionArena, 0, 50) && set("arenaMinBet", d.arenaMinBet, 0.01, 1e5) && set("arenaMaxBet", d.arenaMaxBet, 0.01, 1e5) && set("withdrawMin", d.withdrawMin, 0.01, 1e9) && set("withdrawMax", d.withdrawMax, 0.01, 1e9);
   if (!ok) return res.status(400).json({ error: "Invalid value" });
   if (d.withdrawOpen != null) c.withdrawOpen = !!d.withdrawOpen;
   if (c.withdrawMax < c.withdrawMin) return res.status(400).json({ error: "Max withdraw is below min" });
