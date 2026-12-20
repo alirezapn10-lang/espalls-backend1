@@ -858,7 +858,7 @@ app.post("/telegram/webhook", express.json(), (req, res) => {
       text: `سلام ${name} 👋\n\nبه ربات Espalls Arena خوش آمدید.\nبازی کن، جایزه بگیر و در لیدربرد رقابت کن.`,
       reply_markup: {
         inline_keyboard: [
-          [{ text: "🎮 شروع بازی", web_app: { url: MINIAPP_URL } }],
+          [{ text: "🎮 شروع بازی", web_app: { url: (() => { const u = new URL(MINIAPP_URL); u.searchParams.set("v", "20261220-2"); return u.toString(); })() } }],
           [{ text: "📢 کانال", url: CHANNEL_URL }, { text: "💬 پشتیبانی", url: SUPPORT_URL }]
         ]
       }
