@@ -119,7 +119,7 @@ function minBet() {
 function maxBet() {
   return Number(loadDB().config.arenaMaxBet) || 50;
 }
-function loadHist() {
+function loadHist(syncRound = true) {
   const db = loadDB();
   S.hist = (db.arena_rounds || []).slice().reverse().slice(0, 15).map((r) => ({
     round: r.round_no,
@@ -132,7 +132,7 @@ function loadHist() {
     at: r.at
   }));
   S.played = (db.arena_rounds || []).length;
-  if (db.arena_rounds?.length) S.roundNo = Math.max(...db.arena_rounds.map((r) => r.round_no)) + 1;
+  if (syncRound && db.arena_rounds?.length) S.roundNo = Math.max(...db.arena_rounds.map((r) => r.round_no)) + 1;
 }
 loadHist();
 function view() {
@@ -265,7 +265,7 @@ function finish() {
   }
   S.phase = "RESULT";
   S.played++;
-  loadHist();
+  loadHist(false);
   later(() => {
     S.roundNo++;
     S.entries = [];
