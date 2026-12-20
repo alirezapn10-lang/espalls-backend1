@@ -56,7 +56,8 @@ export function verifyTonProof(input, expectedDomain) {
   try {
     if (!input || input.network !== "-239") throw new Error("Only TON mainnet is supported");
     const { address, public_key, proof } = input;
-    if (!address || !proof || typeof proof.payload !== "string") throw new Error("Missing proof fields");
+    if (!address || !proof || typeof proof.payload !== "string" || !proof.state_init) throw new Error("Missing proof fields");
+    if (typeof public_key !== "string" || !/^[0-9a-f]{64}$/i.test(public_key)) throw new Error("Missing or invalid wallet public key");
     if (!/^[0-9a-f]{64}$/i.test(proof.payload)) throw new Error("Invalid challenge");
     if (typeof proof.signature !== "string") throw new Error("Missing signature");
     const signature = Buffer.from(proof.signature, "base64");
@@ -70,11 +71,8 @@ export function verifyTonProof(input, expectedDomain) {
     if (!derivedAddress.equals(wantedAddress)) throw new Error("Wallet state does not match address");
 
     const publicKey = extractPublicKey(stateInit);
-    if (public_key != null) {
-      if (!/^[0-9a-f]{64}$/i.test(public_key)) throw new Error("Invalid wallet public key");
-      const claimed = Buffer.from(public_key, "hex");
-      if (!crypto.timingSafeEqual(publicKey, claimed)) throw new Error("Public key mismatch");
-    }
+    const claimed = Buffer.from(public_key, "hex");
+    if (!crypto.timingSafeEqual(publicKey, claimed)) throw new Error("Public key mismatch");
 
     const domain = proof.domain?.value;
     if (domain !== expectedDomain) throw new Error("Proof domain mismatch");
