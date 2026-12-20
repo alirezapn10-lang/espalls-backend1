@@ -555,7 +555,8 @@ async function scanDeposits() {
         }
         continue;
       }
-      if (ton + 1e-12 < MIN_DEPOSIT) {
+      // TonConnect's requested value can arrive a few fractions of a milliton lower after wallet/network fees.
+      if (ton + 0.001 < MIN_DEPOSIT) {
         db.processedTx[hash] = { userId: owner, ton, status: "below_minimum", at: now() };
         if (!db.unmatched.some((x) => x.hash === hash)) {
           db.unmatched.push({ hash, from, ton, comment: memo, reason: "below_minimum_deposit", userId: owner, at: now() });
