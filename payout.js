@@ -41,6 +41,8 @@ export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
 
   if (!wallet) {
     const objectIds = [
+      // MyTonWallet default W5 uses networkGlobalId without an explicit context.
+      { networkGlobalId: -239 },
       { networkGlobalId: -239, context: 0 },
       { networkGlobalId: -239, context: 1 },
       { networkGlobalId: -3, context: 0 },
