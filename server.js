@@ -31,6 +31,7 @@ function loadDB() {
   const db = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
   db.balances ||= {};
   db.users ||= {};
+  db.tonProofChallenges ||= {};
   db.processedTx ||= {};
   db.withdraws ||= [];
   db.depositCodes ||= {};
@@ -357,6 +358,10 @@ function authUser(req, res, next) {
     return next();
   }
   res.status(401).json({ error: "unauthorized" });
+}
+function requireTelegramAuth(req, res, next) {
+  if (!String(req.uid || "").startsWith("tg_")) return res.status(401).json({ error: "Telegram authentication required" });
+  next();
 }
 const monthKey = (t = now()) => new Date(t).toISOString().slice(0, 7);
 const rankTop = (board, n) => Object.entries(board || {}).map(([uid, v]) => ({ uid, name: v.name, pts: +v.pts.toFixed(4), played: v.played, wagered: +v.wagered.toFixed(4) })).sort((a, b) => b.pts - a.pts).slice(0, n).map((x, i) => ({ rank: i + 1, ...x }));
