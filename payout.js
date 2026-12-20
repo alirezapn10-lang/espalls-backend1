@@ -110,7 +110,11 @@ export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
   if (apiKey) H.Authorization = `Bearer ${apiKey}`;
   const get = async (p) => {
     const r = await fetch(tonapi + p, { headers: H });
-    if (!r.ok) throw new Error(`${p} ${r.status}`);
+    if (!r.ok) {
+      const e = new Error(`${p} ${r.status}`);
+      e.status = r.status;
+      throw e;
+    }
     return r.json();
   };
   const raw = wallet.address.toRawString();
@@ -118,7 +122,13 @@ export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
   const balance = async () => Number((await get(`/accounts/${raw}`)).balance) / 1e9;
 
   async function send(to, amountTon, comment) {
-    const sq = await seqno();
+    let sq;
+    try {
+      sq = await seqno();
+    } catch (e) {
+      e.definite = true;
+      throw e;
+    }
     const body = comment
       ? beginCell().storeUint(0, 32).storeStringTail(comment).endCell()
       : void 0;
@@ -155,12 +165,6 @@ export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
       const e = new Error(`broadcast ${r.status} ${(await r.text()).slice(0, 150)}`);
       e.definite = true;
       throw e;
-    }
-    for (let i = 0; i < 30; i++) {
-      await sleep(2000);
-      try {
-        if ((await seqno()) > sq) return { confirmed: true, seqno: sq };
-      } catch {}
     }
     return { confirmed: false, seqno: sq };
   }
