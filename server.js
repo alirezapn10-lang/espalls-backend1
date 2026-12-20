@@ -5,6 +5,7 @@ import path from "path";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 import { createPayout, parseAddress } from "./payout.js";
+import { Cell } from "@ton/core";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA = path.join(__dirname, "data");
 const DB_FILE = path.join(DATA, "db.json");
@@ -563,9 +564,10 @@ function codeFor(db, uid) {
 }
 let scanning = false;
 let depositRetryAt = 0;
-let depositBackoffMs = 15000;
+let depositBackoffMs = 60000;
 async function scanDeposits() {
-  if (scanning || now() < depositRetryAt) return true;
+  if (scanning) return false;
+  if (now() < depositRetryAt) return false;
   scanning = true;
   try {
     const headers = {};
@@ -574,6 +576,8 @@ async function scanDeposits() {
     if (!r.ok) {
       const error = new Error("tonapi " + r.status);
       error.status = r.status;
+      const retryAfter = Number(r.headers.get("retry-after") || 0);
+      error.retryAfterMs = retryAfter > 0 ? retryAfter * 1000 : 0;
       throw error;
     }
     const txs = ((await r.json()).transactions || []).slice().reverse();
@@ -594,9 +598,24 @@ async function scanDeposits() {
         typeof decoded === "string" ? decoded : "",
         decoded?.text,
         decoded?.comment,
+        decoded?.value,
         m.message,
         m.comment
       ].filter((v) => typeof v === "string").map((v) => v.trim().toUpperCase());
+      // TonAPI may omit decoded_body for a valid TON comment. Decode the
+      // standard op=0 text comment from raw_body as a safe fallback.
+      if (typeof m.raw_body === "string" && m.raw_body) {
+        try {
+          const cells = Cell.fromBoc(Buffer.from(m.raw_body, "base64"));
+          if (cells.length) {
+            const body = cells[0].beginParse();
+            if (body.remainingBits >= 32 && body.loadUint(32) === 0) {
+              const rawComment = body.loadStringTail().trim().toUpperCase();
+              if (rawComment) memoCandidates.push(rawComment);
+            }
+          }
+        } catch {}
+      }
       const memo = memoCandidates.find((v) => /^[A-Z0-9]{6}$/.test(v) && db.depositCodes[v]);
       const owner = memo ? db.depositCodes[memo].userId : null;
       const from = typeof m.source === "string" ? m.source : m.source.address;
@@ -636,8 +655,10 @@ async function scanDeposits() {
   } catch (e) {
     console.error("scanDeposits", e.message);
     if (e.status === 429 || /\b429\b/.test(e.message)) {
-      depositRetryAt = now() + depositBackoffMs;
-      depositBackoffMs = Math.min(300000, depositBackoffMs * 2);
+      const waitMs = Math.max(depositBackoffMs, Number(e.retryAfterMs) || 0);
+      depositRetryAt = now() + waitMs;
+      depositBackoffMs = Math.min(900000, Math.max(60000, depositBackoffMs * 2));
+      console.warn("TonAPI rate limited; deposit scanner paused for", Math.ceil(waitMs / 1000), "seconds");
     }
     return false;
   } finally {
@@ -696,7 +717,13 @@ app.post("/api/deposit/info", authUser, depositInfo);
 app.post("/api/deposit/code", authUser, depositInfo);
 app.post("/api/deposit/sync", authUser, async (req, res) => {
   const ok = await scanDeposits();
-  res.json({ ok, balance: balanceOf(req.uid), error: ok ? void 0 : "chain lookup failed" });
+  const retryAfterMs = Math.max(0, depositRetryAt - now());
+  res.json({
+    ok,
+    balance: balanceOf(req.uid),
+    retryAfterMs: retryAfterMs || undefined,
+    error: ok ? undefined : retryAfterMs ? "chain lookup rate limited; retry shortly" : "chain lookup failed"
+  });
 });
 app.post("/api/wallet/connect", authUser, (req, res) => {
   const { address, network } = req.body || {};
@@ -1040,7 +1067,7 @@ async function setupTelegram() {
 
 app.listen(PORT, () => {
   if (!BOT_TOKEN && !ALLOW_INSECURE) console.warn("WARNING: BOT_TOKEN is empty - every user request will be rejected (401)");
-  setInterval(scanDeposits, 3e4);
+  setInterval(scanDeposits, 6e4);
   scanDeposits();
   initPayout().then(() => setInterval(processWithdraws, 3e4));
   setupTelegram();
