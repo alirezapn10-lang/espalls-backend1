@@ -633,11 +633,39 @@ app.post("/api/deposit/sync", authUser, async (req, res) => {
   const ok = await scanDeposits();
   res.json({ ok, balance: balanceOf(req.uid), error: ok ? void 0 : "chain lookup failed" });
 });
+app.post("/api/wallet/connect", authUser, (req, res) => {
+  const { address, network } = req.body || {};
+  if (!address) {
+    const db = loadDB();
+    db.users[req.uid] ||= { name: req.uname, created: now() };
+    delete db.users[req.uid].walletAddress;
+    delete db.users[req.uid].walletNetwork;
+    saveDB(db);
+    return res.json({ ok: true, connected: false });
+  }
+  if (String(network) !== "-239") return res.status(400).json({ error: "Please connect a TON mainnet wallet" });
+  let addr;
+  try { addr = parseAddress(address); } catch { addr = null; }
+  if (!addr) return res.status(400).json({ error: "Invalid connected wallet address" });
+  const db = loadDB();
+  db.users[req.uid] ||= { name: req.uname, created: now() };
+  db.users[req.uid].walletAddress = addr.toString({ bounceable: false });
+  db.users[req.uid].walletNetwork = "-239";
+  db.users[req.uid].walletConnectedAt = now();
+  saveDB(db);
+  res.json({ ok: true, connected: true, address: db.users[req.uid].walletAddress });
+});
+app.get("/api/wallet", authUser, (req, res) => {
+  const u = loadDB().users[req.uid] || {};
+  res.json({ connected: !!u.walletAddress, address: u.walletAddress || null, network: u.walletNetwork || null });
+});
 app.post("/api/withdraw", authUser, (req, res) => {
-  const { amount, toAddress } = req.body || {};
+  const { amount } = req.body || {};
   const amt = Math.round(Number(amount) * 1e9) / 1e9;
-  const addr = parseAddress(toAddress);
-  if (!addr || !(amt > 0)) return res.status(400).json({ error: "Invalid address or amount" });
+  const user = loadDB().users[req.uid] || {};
+  const addr = user.walletNetwork === "-239" && user.walletAddress ? parseAddress(user.walletAddress) : null;
+  if (!addr) return res.status(400).json({ error: "Connect your TON wallet before requesting a withdrawal" });
+  if (!(amt > 0)) return res.status(400).json({ error: "Invalid amount" });
   const wc = loadDB().config;
   if (!wc.withdrawOpen) return res.status(400).json({ error: "Withdrawals are temporarily closed" });
   if (amt < wc.withdrawMin) return res.status(400).json({ error: `Minimum withdraw is ${wc.withdrawMin}` });
@@ -648,7 +676,7 @@ app.post("/api/withdraw", authUser, (req, res) => {
   try {
     move(req.uid, -amt, "withdraw");
     const db = loadDB();
-    const item = { id: "wd_" + now() + "_" + crypto.randomBytes(3).toString("hex"), userId: req.uid, amount: amt, toAddress: addr.toString({ bounceable: false }), status: "pending", created: now() };
+    const item = { id: "wd_" + now() + "_" + crypto.randomBytes(3).toString("hex"), userId: req.uid, amount: amt, toAddress: addr.toString({ bounceable: false }), walletNetwork: "-239", status: "pending", created: now() };
     db.withdraws.unshift(item);
     saveDB(db);
     setTimeout(processWithdraws, 100);
