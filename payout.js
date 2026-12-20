@@ -1,4 +1,30 @@
 import { mnemonicToPrivateKey } from "@ton/crypto";
+import { createHmac, pbkdf2Sync, createPrivateKey, createPublicKey } from "node:crypto";
+
+function deriveMyTonWalletBip39KeyPair(words, accountIndex = 0) {
+  // MyTonWallet multichain mnemonic: BIP39 seed + SLIP-0010 Ed25519.
+  const phrase = words.join(" ").normalize("NFKD");
+  const seed = pbkdf2Sync(phrase, "mnemonic", 2048, 64, "sha512");
+  const hmac512 = (key, data) => createHmac("sha512", key).update(data).digest();
+  let I = hmac512(Buffer.from("ed25519 seed", "utf8"), seed);
+  let key = I.subarray(0, 32);
+  let chainCode = I.subarray(32);
+  for (const index of [44, 607, accountIndex]) {
+    const childIndex = Buffer.alloc(4);
+    childIndex.writeUInt32BE(index + 0x80000000);
+    I = hmac512(chainCode, Buffer.concat([Buffer.from([0]), key, childIndex]));
+    key = I.subarray(0, 32);
+    chainCode = I.subarray(32);
+  }
+  const privateKey = createPrivateKey({
+    key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), key]),
+    format: "der",
+    type: "pkcs8",
+  });
+  const publicDer = createPublicKey(privateKey).export({ format: "der", type: "spki" });
+  const publicKey = Buffer.from(publicDer).subarray(-32);
+  return { publicKey, secretKey: Buffer.concat([key, publicKey]) };
+}
 import { WalletContractV3R2, WalletContractV4, WalletContractV5R1, internal, external, storeMessage, SendMode } from "@ton/ton";
 import { Address, beginCell, toNano } from "@ton/core";
 
@@ -25,7 +51,11 @@ export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
   if (words.length !== 12 && words.length !== 24) {
     throw new Error("Mnemonic must be 12 or 24 words, got " + words.length);
   }
-  const kp = await mnemonicToPrivateKey(words);
+  // MyTonWallet 12-word phrases are BIP39 multichain phrases, not TON-native mnemonics.
+  // 24-word TON-native phrases continue to use @ton/crypto's TON derivation.
+  const kp = words.length === 12
+    ? deriveMyTonWalletBip39KeyPair(words, 0)
+    : await mnemonicToPrivateKey(words);
   const target = Address.parse(treasury);
   let wallet = null;
 
