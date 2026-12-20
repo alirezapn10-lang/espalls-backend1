@@ -572,15 +572,35 @@ async function scanDeposits() {
   try {
     const headers = {};
     if (process.env.TONAPI_KEY) headers.Authorization = `Bearer ${process.env.TONAPI_KEY}`;
-    const r = await fetch(`${TONAPI}/blockchain/accounts/${encodeURIComponent(TREASURY)}/transactions?limit=100`, { headers });
-    if (!r.ok) {
-      const error = new Error("tonapi " + r.status);
-      error.status = r.status;
-      const retryAfter = Number(r.headers.get("retry-after") || 0);
+    const primary = await fetch(`${TONAPI}/blockchain/accounts/${encodeURIComponent(TREASURY)}/transactions?limit=100`, { headers });
+    let txs = [];
+    if (primary.ok) {
+      txs = ((await primary.json()).transactions || []).slice().reverse();
+    } else if (primary.status === 429 || primary.status >= 500) {
+      // TonAPI's unauthenticated quota can be exhausted. Fall back to TON Center
+      // so confirmed incoming TON deposits continue to be reconciled.
+      const fallbackHeaders = {};
+      if (process.env.TONCENTER_API_KEY) fallbackHeaders["X-API-Key"] = process.env.TONCENTER_API_KEY;
+      const centerBase = (process.env.TONCENTER_URL || "https://toncenter.com/api/v2").replace(/\\/+$/, "");
+      const fallback = await fetch(`${centerBase}/getTransactions?address=${encodeURIComponent(TREASURY)}&limit=100`, { headers: fallbackHeaders });
+      if (!fallback.ok) {
+        const error = new Error("tonapi " + primary.status + "; toncenter " + fallback.status);
+        error.status = fallback.status;
+        const retryAfter = Number(fallback.headers.get("retry-after") || primary.headers.get("retry-after") || 0);
+        error.retryAfterMs = retryAfter > 0 ? retryAfter * 1000 : 0;
+        throw error;
+      }
+      const centerData = await fallback.json();
+      if (centerData.ok !== true || !Array.isArray(centerData.result)) throw new Error("toncenter returned an invalid transaction response");
+      txs = centerData.result.slice().reverse();
+      console.warn("Deposit scanner using TON Center fallback after TonAPI", primary.status);
+    } else {
+      const error = new Error("tonapi " + primary.status);
+      error.status = primary.status;
+      const retryAfter = Number(primary.headers.get("retry-after") || 0);
       error.retryAfterMs = retryAfter > 0 ? retryAfter * 1000 : 0;
       throw error;
     }
-    const txs = ((await r.json()).transactions || []).slice().reverse();
     const db = loadDB();
     const done = [];
     for (const tx of txs) {
