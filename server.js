@@ -928,6 +928,49 @@ app.post("/api/admin/bonus/players", authAdmin, (req, res) => {
   note("bonus", "بونوس بازیکنان " + amount + " به " + n + " بازیکن دارای سابقه بازی");
   res.json({ ok: true, users: n, amount, type: "players" });
 });
+function saveAdminBalanceSnapshot(label) {
+  const snapshot = DB_FILE + "." + label + "." + now();
+  if (fs.existsSync(DB_FILE)) fs.copyFileSync(DB_FILE, snapshot);
+  return path.basename(snapshot);
+}
+app.post("/api/admin/balances/zero-all", authAdmin, (req, res) => {
+  const db = loadDB();
+  const snapshot = saveAdminBalanceSnapshot("pre-zero");
+  const ids = new Set([...Object.keys(db.balances || {}), ...Object.keys(db.users || {})]);
+  let users = 0;
+  let previousTotal = 0;
+  for (const uid of ids) {
+    if (!String(uid).startsWith("tg_")) continue;
+    const old = Number(db.balances[uid] || 0);
+    if (!Number.isFinite(old)) continue;
+    previousTotal += old;
+    db.balances[uid] = 0;
+    users++;
+  }
+  saveDB(db);
+  note("admin_balance", "صفرسازی همگانی موجودی TON برای " + users + " کاربر");
+  res.json({ ok: true, users, previousTotal: +previousTotal.toFixed(9), snapshot });
+});
+app.post("/api/admin/balances/deduct-all", authAdmin, (req, res) => {
+  const amount = Number(req.body?.amount);
+  if (!(amount > 0) || !Number.isFinite(amount)) return res.status(400).json({ error: "amount must be > 0" });
+  const db = loadDB();
+  const ids = new Set([...Object.keys(db.balances || {}), ...Object.keys(db.users || {})]);
+  let users = 0;
+  let deducted = 0;
+  for (const uid of ids) {
+    if (!String(uid).startsWith("tg_")) continue;
+    const old = Math.max(0, Number(db.balances[uid] || 0));
+    if (!Number.isFinite(old)) continue;
+    const next = Math.max(0, old - amount);
+    deducted += old - next;
+    db.balances[uid] = +next.toFixed(9);
+    users++;
+  }
+  saveDB(db);
+  note("admin_balance", "کسر همگانی " + amount + " TON از " + users + " کاربر؛ کسر واقعی " + deducted.toFixed(9));
+  res.json({ ok: true, users, amount, deducted: +deducted.toFixed(9) });
+});
 app.get("/api/admin/users", authAdmin, (req, res) => {
   const db = loadDB();
   const items = Object.keys(db.users || {}).map((uid) => ({
