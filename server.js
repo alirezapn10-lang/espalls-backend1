@@ -660,30 +660,45 @@ app.get("/api/wallet", authUser, (req, res) => {
   res.json({ connected: !!u.walletAddress, address: u.walletAddress || null, network: u.walletNetwork || null });
 });
 app.post("/api/withdraw", authUser, (req, res) => {
-  const { amount } = req.body || {};
+  const { amount, walletAddress, network } = req.body || {};
   const amt = Math.round(Number(amount) * 1e9) / 1e9;
-  const user = loadDB().users[req.uid] || {};
-  const addr = user.walletNetwork === "-239" && user.walletAddress ? parseAddress(user.walletAddress) : null;
-  if (!addr) return res.status(400).json({ error: "Connect your TON wallet before requesting a withdrawal" });
   if (!(amt > 0)) return res.status(400).json({ error: "Invalid amount" });
-  const wc = loadDB().config;
+  if (String(network) !== "-239") return res.status(400).json({ error: "Connect your TON mainnet wallet before requesting a withdrawal" });
+  const addr = parseAddress(walletAddress);
+  if (!addr || addr.workChain !== 0) return res.status(400).json({ error: "The currently connected TON wallet address is invalid" });
+
+  // Bind the live TonConnect account and snapshot its address in the same DB write.
+  // This prevents a delayed wallet-change callback from making a withdrawal use a stale address.
+  const db = loadDB();
+  db.users[req.uid] ||= { name: req.uname, created: now() };
+  const user = db.users[req.uid];
+  user.walletAddress = addr.toString({ bounceable: false });
+  user.walletNetwork = "-239";
+  user.walletConnectedAt = now();
+
+  const wc = db.config;
   if (!wc.withdrawOpen) return res.status(400).json({ error: "Withdrawals are temporarily closed" });
   if (amt < wc.withdrawMin) return res.status(400).json({ error: `Minimum withdraw is ${wc.withdrawMin}` });
   if (amt > wc.withdrawMax) return res.status(400).json({ error: `Maximum withdraw is ${wc.withdrawMax}` });
-  const db0 = loadDB();
-  if (db0.withdraws.some((w) => w.userId === req.uid && ["pending", "sending", "check"].includes(w.status)))
+  if (db.withdraws.some((w) => w.userId === req.uid && ["pending", "sending", "check"].includes(w.status)))
     return res.status(400).json({ error: "You already have a withdrawal in progress" });
-  try {
-    move(req.uid, -amt, "withdraw");
-    const db = loadDB();
-    const item = { id: "wd_" + now() + "_" + crypto.randomBytes(3).toString("hex"), userId: req.uid, amount: amt, toAddress: addr.toString({ bounceable: false }), walletNetwork: "-239", status: "pending", created: now() };
-    db.withdraws.unshift(item);
-    saveDB(db);
-    setTimeout(processWithdraws, 100);
-    res.json({ ok: true, request: item, balance: balanceOf(req.uid), auto: !!payout && amt <= WD_AUTO_MAX });
-  } catch (e) {
-    res.status(400).json({ error: e.message });
-  }
+  const currentBalance = Number(db.balances[req.uid] || 0);
+  if (currentBalance + 1e-12 < amt) return res.status(400).json({ error: "Insufficient balance" });
+
+  db.balances[req.uid] = Math.max(0, +(currentBalance - amt).toFixed(9));
+  const item = {
+    id: "wd_" + now() + "_" + crypto.randomBytes(3).toString("hex"),
+    userId: req.uid,
+    amount: amt,
+    toAddress: user.walletAddress,
+    walletNetwork: "-239",
+    status: "pending",
+    created: now()
+  };
+  db.withdraws.unshift(item);
+  saveDB(db);
+  setTimeout(processWithdraws, 100);
+  res.json({ ok: true, request: item, balance: db.balances[req.uid], auto: !!payout && amt <= WD_AUTO_MAX });
 });
 app.get("/api/withdraws", authUser, (req, res) => res.json({ items: loadDB().withdraws.filter((w) => w.userId === req.uid).slice(0, 5).map(({ id, amount, status, created, sentAmount }) => ({ id, amount, status, created, sentAmount })) }));
 app.get("/api/admin/arena", authAdmin, (req, res) => {
