@@ -19,6 +19,7 @@ function loadDB() {
     const init = {
       balances: {},
       users: {},
+      tonProofChallenges: {},
       processedTx: {},
       withdraws: [],
       depositCodes: {},
@@ -336,7 +337,9 @@ function verifyInitData(init) {
   const secret = crypto.createHmac("sha256", "WebAppData").update(BOT_TOKEN).digest();
   const calc = crypto.createHmac("sha256", secret).update(str).digest("hex");
   if (calc.length !== hash.length || !crypto.timingSafeEqual(Buffer.from(calc), Buffer.from(hash))) return null;
-  if (now() / 1e3 - Number(p.get("auth_date") || 0) > 86400) return null;
+  const authDate = Number(p.get("auth_date") || 0);
+  const currentSeconds = Math.floor(now() / 1e3);
+  if (!Number.isSafeInteger(authDate) || Math.abs(currentSeconds - authDate) > 86400) return null;
   try {
     return JSON.parse(p.get("user"));
   } catch {
@@ -346,6 +349,7 @@ function verifyInitData(init) {
 function authUser(req, res, next) {
   const u = verifyInitData(req.headers["x-tg-init"]);
   if (u) {
+    req.telegramAuthenticated = true;
     req.uid = "tg_" + u.id;
     req.uname = u.username || u.first_name || "Player";
     req.photo = u.photo_url || null;
@@ -360,7 +364,7 @@ function authUser(req, res, next) {
   res.status(401).json({ error: "unauthorized" });
 }
 function requireTelegramAuth(req, res, next) {
-  if (!String(req.uid || "").startsWith("tg_")) return res.status(401).json({ error: "Telegram authentication required" });
+  if (req.telegramAuthenticated !== true) return res.status(401).json({ error: "Verified Telegram Mini App authentication required" });
   next();
 }
 const monthKey = (t = now()) => new Date(t).toISOString().slice(0, 7);
