@@ -319,7 +319,7 @@ const TREASURY = process.env.TREASURY_ADDRESS || "UQBeNBFJhEYQ25bg-P-RWj1Eda1D7P
 const ADMIN_SECRET = process.env.ADMIN_SECRET || "change-me";
 const TONAPI = (process.env.TONAPI_URL || "https://tonapi.io/v2").replace(/\/+$/, "");
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
-const MINIAPP_URL = process.env.MINIAPP_URL || "https://alirezapn10-lang.github.io/espalls-arena1/";
+const MINIAPP_URL = process.env.MINIAPP_URL || "https://espalls-arena-frontend-production.up.railway.app/";
 const CHANNEL_URL = process.env.CHANNEL_URL || "https://t.me/";
 const SUPPORT_URL = process.env.SUPPORT_URL || "https://t.me/";
 const ALLOW_INSECURE = process.env.ALLOW_INSECURE === "1";
@@ -858,7 +858,7 @@ app.post("/telegram/webhook", express.json(), (req, res) => {
       text: `سلام ${name} 👋\n\nبه ربات Espalls Arena خوش آمدید.\nبازی کن، جایزه بگیر و در لیدربرد رقابت کن.`,
       reply_markup: {
         inline_keyboard: [
-          [{ text: "🎮 شروع بازی", web_app: { url: (() => { const u = new URL(MINIAPP_URL); u.searchParams.set("v", "20261220-2"); return u.toString(); })() } }],
+          [{ text: "🎮 شروع بازی", web_app: { url: (() => { const u = new URL(MINIAPP_URL); u.searchParams.set("v", "20261220-3"); return u.toString(); })() } }],
           [{ text: "📢 کانال", url: CHANNEL_URL }, { text: "💬 پشتیبانی", url: SUPPORT_URL }]
         ]
       }
@@ -891,6 +891,21 @@ async function setupTelegram() {
     });
     const j = await r.json();
     console.log("Telegram webhook", j.ok ? "OK " + hook : JSON.stringify(j));
+    const menuUrl = new URL(MINIAPP_URL);
+    menuUrl.searchParams.set("v", "20261220-3");
+    const menu = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/setChatMenuButton`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        menu_button: {
+          type: "web_app",
+          text: "🎮 شروع بازی",
+          web_app: { url: menuUrl.toString() }
+        }
+      })
+    });
+    const menuResult = await menu.json();
+    console.log("Telegram Mini App menu", menuResult.ok ? "OK" : JSON.stringify(menuResult));
   } catch (e) {
     console.error("setWebhook", e.message);
   }
