@@ -49,7 +49,18 @@ function loadDB() {
   return db;
 }
 function saveDB(db) {
-  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+  const tmp = DB_FILE + ".tmp";
+  const backup = DB_FILE + ".bak";
+  const data = JSON.stringify(db, null, 2);
+  const fd = fs.openSync(tmp, "w");
+  try {
+    fs.writeFileSync(fd, data, "utf8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (fs.existsSync(DB_FILE)) fs.copyFileSync(DB_FILE, backup);
+  fs.renameSync(tmp, DB_FILE);
 }
 function balanceOf(uid) {
   return loadDB().balances[String(uid)] || 0;
@@ -466,13 +477,21 @@ function tell(uid, text) {
     });
 }
 let paying = false;
+let payoutRetryAt = 0;
+let payoutBackoffMs = 15000;
 async function processWithdraws() {
-  if (!payout || paying) return;
+  if (!payout || paying || now() < payoutRetryAt) return;
   paying = true;
   try {
-    const db = loadDB();
-    if (db.withdraws.some((w2) => w2.status === "sending" || w2.status === "check")) return;
-    if (db.withdraws.some((w2) => w2.status === "broadcast" && now() - w2.sentAt < 18e4)) return;
+    let db = loadDB();
+    const active = db.withdraws.find((x) => x.status === "sending");
+    if (active) {
+      const started = Number(active.startedAt || active.created || now());
+      if (now() - started < 180000) return;
+      setWd(active.id, { status: "check", lastError: "stale_sending_requires_manual_chain_check" });
+      db = loadDB();
+    }
+    if (db.withdraws.some((w2) => w2.status === "broadcast" && now() - Number(w2.sentAt || 0) < 180000)) return;
     const w = db.withdraws.slice().reverse().find((x) => x.status === "pending" && x.amount <= WD_AUTO_MAX);
     if (!w) return;
     const amt = +(w.amount - WD_FEE).toFixed(9);
@@ -480,7 +499,8 @@ async function processWithdraws() {
       setWd(w.id, { status: "failed", lastError: "amount below fee" });
       return;
     }
-    if (await payout.balance() < amt + 0.1) {
+    const treasuryBalance = await payout.balance();
+    if (treasuryBalance < amt + 0.1) {
       console.warn("treasury balance too low for withdraw", w.id);
       return;
     }
@@ -488,17 +508,29 @@ async function processWithdraws() {
     try {
       const r = await payout.send(parseAddress(w.toAddress), amt, "Espalls withdraw");
       setWd(w.id, { status: r.confirmed ? "sent" : "broadcast", sentAmount: amt, seqno: r.seqno, sentAt: now() });
-      console.log("withdraw sent", w.id, amt, "->", w.toAddress);
-      tell(w.userId, `✅ Withdrawal sent: ${amt} TON`);
+      payoutRetryAt = 0;
+      payoutBackoffMs = 15000;
+      console.log("withdraw broadcast", w.id, amt, "->", w.toAddress);
+      tell(w.userId, r.confirmed ? "✅ Withdrawal sent: " + amt + " TON" : "⏳ Withdrawal broadcast: " + amt + " TON; awaiting blockchain confirmation.");
     } catch (e) {
       console.error("withdraw error", w.id, e.message);
+      if (e.status === 429 || /\b429\b/.test(e.message)) {
+        payoutRetryAt = now() + payoutBackoffMs;
+        payoutBackoffMs = Math.min(300000, payoutBackoffMs * 2);
+      }
       if (e.definite) {
         const tries = (w.tries || 0) + 1;
         setWd(w.id, { status: tries >= 5 ? "failed" : "pending", tries, lastError: e.message });
-      } else setWd(w.id, { status: "check", lastError: e.message });
+      } else {
+        setWd(w.id, { status: "check", lastError: e.message });
+      }
     }
   } catch (e) {
     console.error("processWithdraws", e.message);
+    if (e.status === 429 || /\b429\b/.test(e.message)) {
+      payoutRetryAt = now() + payoutBackoffMs;
+      payoutBackoffMs = Math.min(300000, payoutBackoffMs * 2);
+    }
   } finally {
     paying = false;
   }
@@ -517,14 +549,20 @@ function codeFor(db, uid) {
   return c;
 }
 let scanning = false;
+let depositRetryAt = 0;
+let depositBackoffMs = 15000;
 async function scanDeposits() {
-  if (scanning) return true;
+  if (scanning || now() < depositRetryAt) return true;
   scanning = true;
   try {
     const headers = {};
     if (process.env.TONAPI_KEY) headers.Authorization = `Bearer ${process.env.TONAPI_KEY}`;
     const r = await fetch(`${TONAPI}/blockchain/accounts/${encodeURIComponent(TREASURY)}/transactions?limit=100`, { headers });
-    if (!r.ok) throw new Error("tonapi " + r.status);
+    if (!r.ok) {
+      const error = new Error("tonapi " + r.status);
+      error.status = r.status;
+      throw error;
+    }
     const txs = ((await r.json()).transactions || []).slice().reverse();
     const db = loadDB();
     const done = [];
@@ -579,9 +617,15 @@ async function scanDeposits() {
         }).catch(() => {
         });
     }
+    depositBackoffMs = 15000;
+    depositRetryAt = 0;
     return true;
   } catch (e) {
     console.error("scanDeposits", e.message);
+    if (e.status === 429 || /\b429\b/.test(e.message)) {
+      depositRetryAt = now() + depositBackoffMs;
+      depositBackoffMs = Math.min(300000, depositBackoffMs * 2);
+    }
     return false;
   } finally {
     scanning = false;
@@ -777,6 +821,25 @@ app.post("/api/admin/bonus", authAdmin, (req, res) => {
   note("bonus", `بونوس همگانی ${amount} به ${n} کاربر`);
   res.json({ ok: true, users: n, amount });
 });
+app.post("/api/admin/bonus/players", authAdmin, (req, res) => {
+  const amount = Number(req.body?.amount);
+  if (!(amount > 0)) return res.status(400).json({ error: "amount must be > 0" });
+  const db = loadDB();
+  const playedUsers = new Set();
+  for (const board of Object.values(db.lb || {})) {
+    for (const [uid, stats] of Object.entries(board || {})) {
+      if (String(uid).startsWith("tg_") && Number(stats?.played || 0) > 0) playedUsers.add(uid);
+    }
+  }
+  let n = 0;
+  for (const uid of playedUsers) {
+    db.balances[uid] = +((db.balances[uid] || 0) + amount).toFixed(9);
+    n++;
+  }
+  saveDB(db);
+  note("bonus", "بونوس بازیکنان " + amount + " به " + n + " بازیکن دارای سابقه بازی");
+  res.json({ ok: true, users: n, amount, type: "players" });
+});
 app.get("/api/admin/users", authAdmin, (req, res) => {
   const db = loadDB();
   const items = Object.keys(db.users || {}).map((uid) => ({
@@ -964,9 +1027,9 @@ async function setupTelegram() {
 
 app.listen(PORT, () => {
   if (!BOT_TOKEN && !ALLOW_INSECURE) console.warn("WARNING: BOT_TOKEN is empty - every user request will be rejected (401)");
-  setInterval(scanDeposits, 8e3);
+  setInterval(scanDeposits, 3e4);
   scanDeposits();
-  initPayout().then(() => setInterval(processWithdraws, 1e4));
+  initPayout().then(() => setInterval(processWithdraws, 3e4));
   setupTelegram();
   ensureEvent();
   housekeeping();
