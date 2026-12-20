@@ -678,12 +678,12 @@ app.get("/api/wallet", authUser, requireTelegramAuth, (req, res) => {
     verifiedAt: u.walletVerifiedAt || null
   });
 });
-app.post("/api/withdraw", authUser, (req, res) => {
+app.post("/api/withdraw", authUser, requireTelegramAuth, (req, res) => {
   const { amount } = req.body || {};
   const amt = Math.round(Number(amount) * 1e9) / 1e9;
   const user = loadDB().users[req.uid] || {};
-  const addr = user.walletNetwork === "-239" && user.walletAddress ? parseAddress(user.walletAddress) : null;
-  if (!addr) return res.status(400).json({ error: "Connect your TON wallet before requesting a withdrawal" });
+  const addr = user.walletNetwork === "-239" && user.walletAddress && user.walletVerifiedAt ? parseAddress(user.walletAddress) : null;
+  if (!addr) return res.status(400).json({ error: "Verify ownership of your TON wallet by reconnecting it before requesting a withdrawal" });
   if (!(amt > 0)) return res.status(400).json({ error: "Invalid amount" });
   const wc = loadDB().config;
   if (!wc.withdrawOpen) return res.status(400).json({ error: "Withdrawals are temporarily closed" });
