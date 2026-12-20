@@ -5,6 +5,7 @@ import path from "path";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 import { createPayout, parseAddress } from "./payout.js";
+import { verifyTonProof } from "./ton-proof.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA = path.join(__dirname, "data");
 const DB_FILE = path.join(DATA, "db.json");
