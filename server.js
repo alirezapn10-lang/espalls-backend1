@@ -76,6 +76,34 @@ function saveDB(db) {
   if (fs.existsSync(DB_FILE)) fs.copyFileSync(DB_FILE, backup);
   fs.renameSync(tmp, DB_FILE);
 }
+function zeroAllUserBalancesOnce() {
+  const db = loadDB();
+  db.maintenance ||= {};
+  const resetKey = "zero-user-balances-2026-12-20";
+  if (db.maintenance[resetKey]) return;
+  const snapshot = DB_FILE + ".pre-zero-20261220";
+  if (fs.existsSync(DB_FILE) && !fs.existsSync(snapshot)) fs.copyFileSync(DB_FILE, snapshot);
+  const ids = new Set([
+    ...Object.keys(db.balances || {}),
+    ...Object.keys(db.users || {})
+  ]);
+  let previousTotal = 0;
+  let affected = 0;
+  for (const uid of ids) {
+    if (!String(uid).startsWith("tg_")) continue;
+    previousTotal += Number(db.balances[uid] || 0);
+    db.balances[uid] = 0;
+    affected++;
+  }
+  db.maintenance[resetKey] = {
+    at: now(),
+    accounts: affected,
+    previousTotal: +previousTotal.toFixed(9),
+    snapshot: "db.json.pre-zero-20261220"
+  };
+  saveDB(db);
+  console.log("ONE_TIME_USER_BALANCE_RESET", JSON.stringify(db.maintenance[resetKey]));
+}
 function balanceOf(uid) {
   return loadDB().balances[String(uid)] || 0;
 }
@@ -1086,6 +1114,7 @@ async function setupTelegram() {
 }
 
 app.listen(PORT, () => {
+  zeroAllUserBalancesOnce();
   if (!BOT_TOKEN && !ALLOW_INSECURE) console.warn("WARNING: BOT_TOKEN is empty - every user request will be rejected (401)");
   setInterval(scanDeposits, 6e4);
   scanDeposits();
