@@ -539,24 +539,31 @@ async function scanDeposits() {
       if (tx.success === false || tx.aborted) continue;
       const ton = Number(nano) / 1e9;
       const decoded = m.decoded_body;
-      const text = [
+      const memoCandidates = [
         typeof decoded === "string" ? decoded : "",
         decoded?.text,
         decoded?.comment,
         m.message,
         m.comment
-      ].filter((v) => typeof v === "string" && v.trim()).join(" ").trim().toUpperCase();
-      const code = (text.match(/[A-Z0-9]{4,8}/g) || []).find((t) => db.depositCodes[t]);
-      const owner = db.depositCodes[text]?.userId || (code ? db.depositCodes[code].userId : null);
+      ].filter((v) => typeof v === "string").map((v) => v.trim().toUpperCase());
+      const memo = memoCandidates.find((v) => /^[A-Z0-9]{6}$/.test(v) && db.depositCodes[v]);
+      const owner = memo ? db.depositCodes[memo].userId : null;
+      const from = typeof m.source === "string" ? m.source : m.source.address;
       if (!owner) {
         if (!db.unmatched.some((x) => x.hash === hash)) {
-          const from = typeof m.source === "string" ? m.source : m.source.address;
-          db.unmatched.push({ hash, from, ton, comment: text, at: now() });
+          db.unmatched.push({ hash, from, ton, comment: memoCandidates.join(" "), reason: "missing_or_invalid_memo", at: now() });
+        }
+        continue;
+      }
+      if (ton + 1e-12 < MIN_DEPOSIT) {
+        db.processedTx[hash] = { userId: owner, ton, status: "below_minimum", at: now() };
+        if (!db.unmatched.some((x) => x.hash === hash)) {
+          db.unmatched.push({ hash, from, ton, comment: memo, reason: "below_minimum_deposit", userId: owner, at: now() });
         }
         continue;
       }
       db.balances[owner] = +((db.balances[owner] || 0) + ton).toFixed(9);
-      db.processedTx[hash] = { userId: owner, ton, at: now() };
+      db.processedTx[hash] = { userId: owner, ton, status: "credited", at: now() };
       done.push({ owner, ton });
     }
     if (done.length) saveDB(db);
