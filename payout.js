@@ -114,7 +114,7 @@ export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
     return r.json();
   };
   const raw = wallet.address.toRawString();
-  const seqno = async () => Number((await get(`/wallets/${raw}/seqno`)).seqno || 0);
+  const seqno = async () => Number((await get(`/wallet/${raw}/seqno`)).seqno || 0);
   const balance = async () => Number((await get(`/accounts/${raw}`)).balance) / 1e9;
 
   async function send(to, amountTon, comment) {
