@@ -5,7 +5,6 @@ import path from "path";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 import { createPayout, parseAddress } from "./payout.js";
-import { verifyTonProof } from "./ton-proof.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA = path.join(__dirname, "data");
 const DB_FILE = path.join(DATA, "db.json");
@@ -19,7 +18,6 @@ function loadDB() {
     const init = {
       balances: {},
       users: {},
-      tonProofChallenges: {},
       processedTx: {},
       withdraws: [],
       depositCodes: {},
@@ -32,7 +30,6 @@ function loadDB() {
   const db = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
   db.balances ||= {};
   db.users ||= {};
-  db.tonProofChallenges ||= {};
   db.processedTx ||= {};
   db.withdraws ||= [];
   db.depositCodes ||= {};
@@ -337,9 +334,7 @@ function verifyInitData(init) {
   const secret = crypto.createHmac("sha256", "WebAppData").update(BOT_TOKEN).digest();
   const calc = crypto.createHmac("sha256", secret).update(str).digest("hex");
   if (calc.length !== hash.length || !crypto.timingSafeEqual(Buffer.from(calc), Buffer.from(hash))) return null;
-  const authDate = Number(p.get("auth_date") || 0);
-  const currentSeconds = Math.floor(now() / 1e3);
-  if (!Number.isSafeInteger(authDate) || Math.abs(currentSeconds - authDate) > 86400) return null;
+  if (now() / 1e3 - Number(p.get("auth_date") || 0) > 86400) return null;
   try {
     return JSON.parse(p.get("user"));
   } catch {
@@ -349,7 +344,6 @@ function verifyInitData(init) {
 function authUser(req, res, next) {
   const u = verifyInitData(req.headers["x-tg-init"]);
   if (u) {
-    req.telegramAuthenticated = true;
     req.uid = "tg_" + u.id;
     req.uname = u.username || u.first_name || "Player";
     req.photo = u.photo_url || null;
@@ -362,10 +356,6 @@ function authUser(req, res, next) {
     return next();
   }
   res.status(401).json({ error: "unauthorized" });
-}
-function requireTelegramAuth(req, res, next) {
-  if (req.telegramAuthenticated !== true) return res.status(401).json({ error: "Verified Telegram Mini App authentication required" });
-  next();
 }
 const monthKey = (t = now()) => new Date(t).toISOString().slice(0, 7);
 const rankTop = (board, n) => Object.entries(board || {}).map(([uid, v]) => ({ uid, name: v.name, pts: +v.pts.toFixed(4), played: v.played, wagered: +v.wagered.toFixed(4) })).sort((a, b) => b.pts - a.pts).slice(0, n).map((x, i) => ({ rank: i + 1, ...x }));
@@ -643,51 +633,38 @@ app.post("/api/deposit/sync", authUser, async (req, res) => {
   const ok = await scanDeposits();
   res.json({ ok, balance: balanceOf(req.uid), error: ok ? void 0 : "chain lookup failed" });
 });
-const TON_PROOF_DOMAIN = process.env.MINIAPP_DOMAIN || "espalls-arena-frontend-production.up.railway.app";
-app.post("/api/ton-proof/payload", authUser, requireTelegramAuth, (req, res) => {
-  const db = loadDB();
-  const t = now();
-  for (const [key, value] of Object.entries(db.tonProofChallenges)) {
-    if (!value || value.expiresAt <= t) delete db.tonProofChallenges[key];
+app.post("/api/wallet/connect", authUser, (req, res) => {
+  const { address, network } = req.body || {};
+  if (!address) {
+    const db = loadDB();
+    db.users[req.uid] ||= { name: req.uname, created: now() };
+    delete db.users[req.uid].walletAddress;
+    delete db.users[req.uid].walletNetwork;
+    saveDB(db);
+    return res.json({ ok: true, connected: false });
   }
-  const payload = crypto.randomBytes(32).toString("hex");
-  db.tonProofChallenges[payload] = { userId: req.uid, expiresAt: t + 5 * 60 * 1000 };
-  saveDB(db);
-  res.json({ ok: true, payload });
-});
-app.post("/api/ton-proof/verify", authUser, requireTelegramAuth, (req, res) => {
-  const input = req.body || {};
-  const verified = verifyTonProof(input, TON_PROOF_DOMAIN);
-  if (verified.error) return res.status(400).json({ error: verified.error });
-  const payload = input.proof?.payload;
+  if (String(network) !== "-239") return res.status(400).json({ error: "Please connect a TON mainnet wallet" });
+  let addr;
+  try { addr = parseAddress(address); } catch { addr = null; }
+  if (!addr) return res.status(400).json({ error: "Invalid connected wallet address" });
   const db = loadDB();
-  const challenge = db.tonProofChallenges[payload];
-  if (!challenge || challenge.userId !== req.uid || challenge.expiresAt <= now())
-    return res.status(400).json({ error: "Wallet proof challenge expired or already used. Disconnect and reconnect your wallet." });
-  delete db.tonProofChallenges[payload];
   db.users[req.uid] ||= { name: req.uname, created: now() };
-  db.users[req.uid].walletAddress = verified.address;
+  db.users[req.uid].walletAddress = addr.toString({ bounceable: false });
   db.users[req.uid].walletNetwork = "-239";
-  db.users[req.uid].walletVerifiedAt = now();
-  db.users[req.uid].walletProofDomain = TON_PROOF_DOMAIN;
+  db.users[req.uid].walletConnectedAt = now();
   saveDB(db);
-  res.json({ ok: true, verified: true, address: verified.address, network: "-239" });
+  res.json({ ok: true, connected: true, address: db.users[req.uid].walletAddress });
 });
-app.get("/api/wallet", authUser, requireTelegramAuth, (req, res) => {
+app.get("/api/wallet", authUser, (req, res) => {
   const u = loadDB().users[req.uid] || {};
-  res.json({
-    verified: !!(u.walletAddress && u.walletNetwork === "-239" && u.walletVerifiedAt),
-    address: u.walletAddress || null,
-    network: u.walletNetwork || null,
-    verifiedAt: u.walletVerifiedAt || null
-  });
+  res.json({ connected: !!u.walletAddress, address: u.walletAddress || null, network: u.walletNetwork || null });
 });
-app.post("/api/withdraw", authUser, requireTelegramAuth, (req, res) => {
+app.post("/api/withdraw", authUser, (req, res) => {
   const { amount } = req.body || {};
   const amt = Math.round(Number(amount) * 1e9) / 1e9;
   const user = loadDB().users[req.uid] || {};
-  const addr = user.walletNetwork === "-239" && user.walletAddress && user.walletVerifiedAt ? parseAddress(user.walletAddress) : null;
-  if (!addr) return res.status(400).json({ error: "Verify ownership of your TON wallet by reconnecting it before requesting a withdrawal" });
+  const addr = user.walletNetwork === "-239" && user.walletAddress ? parseAddress(user.walletAddress) : null;
+  if (!addr) return res.status(400).json({ error: "Connect your TON wallet before requesting a withdrawal" });
   if (!(amt > 0)) return res.status(400).json({ error: "Invalid amount" });
   const wc = loadDB().config;
   if (!wc.withdrawOpen) return res.status(400).json({ error: "Withdrawals are temporarily closed" });
