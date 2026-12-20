@@ -581,7 +581,7 @@ async function scanDeposits() {
       // so confirmed incoming TON deposits continue to be reconciled.
       const fallbackHeaders = {};
       if (process.env.TONCENTER_API_KEY) fallbackHeaders["X-API-Key"] = process.env.TONCENTER_API_KEY;
-      const centerBase = (process.env.TONCENTER_URL || "https://toncenter.com/api/v2").replace(/\\/+$/, "");
+      const centerBase = process.env.TONCENTER_URL || "https://toncenter.com/api/v2";
       const fallback = await fetch(`${centerBase}/getTransactions?address=${encodeURIComponent(TREASURY)}&limit=100`, { headers: fallbackHeaders });
       if (!fallback.ok) {
         const error = new Error("tonapi " + primary.status + "; toncenter " + fallback.status);
