@@ -14,6 +14,11 @@ const toNano = (g) => Math.round(Number(g) * 1e9);
 const toGram = (n) => Number(n) / 1e9;
 const sha256 = (s) => crypto.createHash("sha256").update(String(s)).digest("hex");
 function loadDB() {
+  const backupFile = DB_FILE + ".bak";
+  if (!fs.existsSync(DB_FILE) && fs.existsSync(backupFile)) {
+    fs.copyFileSync(backupFile, DB_FILE);
+    console.error("Recovered missing database file from persistent backup");
+  }
   if (!fs.existsSync(DB_FILE)) {
     const init = {
       balances: {},
@@ -27,7 +32,15 @@ function loadDB() {
     fs.writeFileSync(DB_FILE, JSON.stringify(init, null, 2));
     return init;
   }
-  const db = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+  let db;
+  try {
+    db = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+  } catch (error) {
+    if (!fs.existsSync(backupFile)) throw error;
+    db = JSON.parse(fs.readFileSync(backupFile, "utf8"));
+    fs.copyFileSync(backupFile, DB_FILE);
+    console.error("Recovered invalid database file from persistent backup:", error.message);
+  }
   db.balances ||= {};
   db.users ||= {};
   db.processedTx ||= {};
