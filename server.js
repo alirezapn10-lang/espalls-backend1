@@ -5,7 +5,6 @@ import path from "path";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 import { createPayout, parseAddress } from "./payout.js";
-import { Cell } from "@ton/core";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA = path.join(__dirname, "data");
 const DB_FILE = path.join(DATA, "db.json");
@@ -15,11 +14,6 @@ const toNano = (g) => Math.round(Number(g) * 1e9);
 const toGram = (n) => Number(n) / 1e9;
 const sha256 = (s) => crypto.createHash("sha256").update(String(s)).digest("hex");
 function loadDB() {
-  const backupFile = DB_FILE + ".bak";
-  if (!fs.existsSync(DB_FILE) && fs.existsSync(backupFile)) {
-    fs.copyFileSync(backupFile, DB_FILE);
-    console.error("Recovered missing database file from persistent backup");
-  }
   if (!fs.existsSync(DB_FILE)) {
     const init = {
       balances: {},
@@ -33,15 +27,7 @@ function loadDB() {
     fs.writeFileSync(DB_FILE, JSON.stringify(init, null, 2));
     return init;
   }
-  let db;
-  try {
-    db = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
-  } catch (error) {
-    if (!fs.existsSync(backupFile)) throw error;
-    db = JSON.parse(fs.readFileSync(backupFile, "utf8"));
-    fs.copyFileSync(backupFile, DB_FILE);
-    console.error("Recovered invalid database file from persistent backup:", error.message);
-  }
+  const db = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
   db.balances ||= {};
   db.users ||= {};
   db.processedTx ||= {};
@@ -55,54 +41,12 @@ function loadDB() {
   db.eventHistory ||= [];
   db.config ||= { commissionArena: 5, arenaMinBet: 0.01, arenaMaxBet: 50 };
   db.config.withdrawOpen ??= true;
-  db.config.botEnabled ??= true;
-  db.config.botAmount ??= 0.01;
-  db.config.botUnlimited ??= true;
   db.config.withdrawMin ??= Number(process.env.MIN_WITHDRAW || 0.5);
   db.config.withdrawMax ??= 1e3;
   return db;
 }
 function saveDB(db) {
-  const tmp = DB_FILE + ".tmp";
-  const backup = DB_FILE + ".bak";
-  const data = JSON.stringify(db, null, 2);
-  const fd = fs.openSync(tmp, "w");
-  try {
-    fs.writeFileSync(fd, data, "utf8");
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  if (fs.existsSync(DB_FILE)) fs.copyFileSync(DB_FILE, backup);
-  fs.renameSync(tmp, DB_FILE);
-}
-function zeroAllUserBalancesOnce() {
-  const db = loadDB();
-  db.maintenance ||= {};
-  const resetKey = "zero-user-balances-2026-12-20";
-  if (db.maintenance[resetKey]) return;
-  const snapshot = DB_FILE + ".pre-zero-20261220";
-  if (fs.existsSync(DB_FILE) && !fs.existsSync(snapshot)) fs.copyFileSync(DB_FILE, snapshot);
-  const ids = new Set([
-    ...Object.keys(db.balances || {}),
-    ...Object.keys(db.users || {})
-  ]);
-  let previousTotal = 0;
-  let affected = 0;
-  for (const uid of ids) {
-    if (!String(uid).startsWith("tg_")) continue;
-    previousTotal += Number(db.balances[uid] || 0);
-    db.balances[uid] = 0;
-    affected++;
-  }
-  db.maintenance[resetKey] = {
-    at: now(),
-    accounts: affected,
-    previousTotal: +previousTotal.toFixed(9),
-    snapshot: "db.json.pre-zero-20261220"
-  };
-  saveDB(db);
-  console.log("ONE_TIME_USER_BALANCE_RESET", JSON.stringify(db.maintenance[resetKey]));
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
 }
 function balanceOf(uid) {
   return loadDB().balances[String(uid)] || 0;
@@ -122,11 +66,12 @@ const SPIN_MS = Number(process.env.SPIN_MS || 22e3);
 const RESULT_MS = Number(process.env.RESULT_MS || 6e3);
 const MAX_ENTRIES = 50;
 const BOT = "bot_0";
-const BOT_CFG = loadDB().config;
 const S = {
   phase: "WAITING",
+  // WAITING | COUNTDOWN | SPINNING | RESULT
   roundNo: 1,
   entries: [],
+  // { uid, name, stake (GRAM), photo }
   seed: "",
   seedHash: "",
   countdownEndsAt: 0,
@@ -137,9 +82,9 @@ const S = {
   timers: [],
   countdownSec: 15,
   alwaysOpen: true,
-  botOn: BOT_CFG.botEnabled !== false,
-  botAmount: Number(BOT_CFG.botAmount) || 0.01,
-  botUnlimited: BOT_CFG.botUnlimited !== false,
+  botOn: true,
+  botAmount: 0.01,
+  botUnlimited: true,
   hist: [],
   played: 0
 };
@@ -172,7 +117,7 @@ function minBet() {
 function maxBet() {
   return Number(loadDB().config.arenaMaxBet) || 50;
 }
-function loadHist(syncRound = true) {
+function loadHist() {
   const db = loadDB();
   S.hist = (db.arena_rounds || []).slice().reverse().slice(0, 15).map((r) => ({
     round: r.round_no,
@@ -185,7 +130,7 @@ function loadHist(syncRound = true) {
     at: r.at
   }));
   S.played = (db.arena_rounds || []).length;
-  if (syncRound && db.arena_rounds?.length) S.roundNo = Math.max(...db.arena_rounds.map((r) => r.round_no)) + 1;
+  if (db.arena_rounds?.length) S.roundNo = Math.max(...db.arena_rounds.map((r) => r.round_no)) + 1;
 }
 loadHist();
 function view() {
@@ -318,7 +263,7 @@ function finish() {
   }
   S.phase = "RESULT";
   S.played++;
-  loadHist(false);
+  loadHist();
   later(() => {
     S.roundNo++;
     S.entries = [];
@@ -344,22 +289,30 @@ function join(userId, name, amount, photo) {
   if ((cur?.stake || 0) + amt > max)
     throw Object.assign(new Error(`Max bet ${max}`), { status: 400 });
   move(userId, -amt, "arena_bet");
-  if (cur) {
-  cur.stake += amt;
-  cur.name = name;
-  cur.photo = photo || cur.photo || null;
-} else {
-  S.entries.push({
-    uid: userId,
-    name,
-    stake: amt,
-    photo: photo || null,
-    shape: "circle"
-  });
+  if (cur) cur.stake += amt;
+  else {
+    const shapes = ["circle", "square", "triangle", "diamond", "hex", "star", "pentagon", "cross"];
+    S.entries.push({
+      uid: userId,
+      name: name || userId,
+      stake: amt,
+      photo: photo || null,
+      shape: shapes[S.entries.length % shapes.length]
+    });
+  }
+  maybeBot();
+  if (S.phase === "WAITING" && S.entries.length >= 2) startCountdown();
+  return view();
 }
-if (S.phase === "WAITING" && S.entries.length >= 2) startCountdown();
-if (S.phase === "COUNTDOWN" && S.entries.length < 2) backToWaiting();
-return view();
+function leave(userId) {
+  if (S.phase === "SPINNING" || S.phase === "RESULT")
+    throw Object.assign(new Error("Frozen"), { status: 400 });
+  const e = S.entries.find((x) => x.uid === userId);
+  if (!e) throw Object.assign(new Error("No stake"), { status: 400 });
+  move(userId, e.stake, "arena_refund");
+  S.entries = S.entries.filter((x) => x !== e);
+  if (S.phase === "COUNTDOWN" && S.entries.length < 2) backToWaiting();
+  return view();
 }
 setInterval(() => {
   if (S.phase === "WAITING" && S.entries.length === 0 && S.botOn) maybeBot();
@@ -370,9 +323,9 @@ app.use(express.json());
 const PORT = process.env.PORT || 3e3;
 const TREASURY = process.env.TREASURY_ADDRESS || "UQBeNBFJhEYQ25bg-P-RWj1Eda1D7PLEpo0SfBHPgXi9RCOv";
 const ADMIN_SECRET = process.env.ADMIN_SECRET || "change-me";
-const TONAPI = (process.env.TONAPI_URL || "https://tonapi.io/v2").replace(/\/+$/, "");
+const TONAPI = process.env.TONAPI_URL || "https://tonapi.io/v2";
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
-const MINIAPP_URL = process.env.MINIAPP_URL || "https://espalls-arena-frontend-production.up.railway.app/";
+const MINIAPP_URL = process.env.MINIAPP_URL || "https://alirezapn10-lang.github.io/espalls-arena1/";
 const CHANNEL_URL = process.env.CHANNEL_URL || "https://t.me/";
 const SUPPORT_URL = process.env.SUPPORT_URL || "https://t.me/";
 const ALLOW_INSECURE = process.env.ALLOW_INSECURE === "1";
@@ -411,6 +364,7 @@ function authUser(req, res, next) {
   res.status(401).json({ error: "unauthorized" });
 }
 const monthKey = (t = now()) => new Date(t).toISOString().slice(0, 7);
+const maskName = (n) => { const c = Array.from(String(n || "Player")); return c.length > 4 ? c.slice(0, 2).join("") + "***" + c.slice(-2).join("") : c[0] + "***"; };
 const rankTop = (board, n) => Object.entries(board || {}).map(([uid, v]) => ({ uid, name: v.name, pts: +v.pts.toFixed(4), played: v.played, wagered: +v.wagered.toFixed(4) })).sort((a, b) => b.pts - a.pts).slice(0, n).map((x, i) => ({ rank: i + 1, ...x }));
 function note(type, text) {
   const db = loadDB();
@@ -449,6 +403,7 @@ function recordRound(w) {
     p.name = e.name;
     p.played++;
     p.wagered += e.stake;
+    if (e.photo) p.photo = e.photo;
     p.pts += e === w ? S.prize : e.stake * 0.1;
     if (evOn) {
       const u = ev.users[e.uid] ||= { name: e.name, rounds: 0, wagered: 0 };
@@ -470,7 +425,7 @@ function finishEvent() {
     ev.result = { qualified: q.length, drawn: true, winner: win, drawnAt: now() };
   } else ev.result = { qualified: q.length, drawn: false, drawnAt: now() };
   saveDB(db);
-  note("event", ev.result.drawn ? `🎁 Launch event finished: ${q.length} players reached ${ev.minRounds}+ rounds. Lottery winner: ${ev.result.winner.name} ( ${ev.result.winner.uid}), ${ev.result.winner.rounds} rounds, ${ev.result.winner.wagered} GRAM played.` : `🎁 Launch event finished: only ${q.length} players reached ${ev.minRounds}+ rounds (need ${ev.lotteryMin} for the lottery). No draw was made.`);
+  note("event", ev.result.drawn ? `🎁 Launch event finished: ${q.length} players reached ${ev.minRounds}+ rounds. Lottery winner: ${ev.result.winner.name} (${ev.result.winner.uid}), ${ev.result.winner.rounds} rounds, ${ev.result.winner.wagered} GRAM played.` : `🎁 Launch event finished: only ${q.length} players reached ${ev.minRounds}+ rounds (need ${ev.lotteryMin} for the lottery). No draw was made.`);
 }
 function housekeeping() {
   try {
@@ -480,7 +435,7 @@ function housekeeping() {
         const top3 = rankTop(db.lb[m], 3);
         db.lbClosed[m] = { month: m, top3, closedAt: now() };
         saveDB(db);
-        note("leaderboard", `🏆 Leaderboard ${m} finished. ` + (top3.map((t) => `# ${t.rank} ${t.name} ( ${t.uid}) ${t.pts} pts`).join(" | ") || "no players"));
+        note("leaderboard", `🏆 Leaderboard ${m} finished. ` + (top3.map((t) => `#${t.rank} ${t.name} (${t.uid}) ${t.pts} pts`).join(" | ") || "no players"));
       }
     }
     if (db.event && db.event.status === "running" && now() >= db.event.endsAt) finishEvent();
@@ -519,21 +474,13 @@ function tell(uid, text) {
     });
 }
 let paying = false;
-let payoutRetryAt = 0;
-let payoutBackoffMs = 15000;
 async function processWithdraws() {
-  if (!payout || paying || now() < payoutRetryAt) return;
+  if (!payout || paying) return;
   paying = true;
   try {
-    let db = loadDB();
-    const active = db.withdraws.find((x) => x.status === "sending");
-    if (active) {
-      const started = Number(active.startedAt || active.created || now());
-      if (now() - started < 180000) return;
-      setWd(active.id, { status: "check", lastError: "stale_sending_requires_manual_chain_check" });
-      db = loadDB();
-    }
-    if (db.withdraws.some((w2) => w2.status === "broadcast" && now() - Number(w2.sentAt || 0) < 180000)) return;
+    const db = loadDB();
+    if (db.withdraws.some((w2) => w2.status === "sending" || w2.status === "check")) return;
+    if (db.withdraws.some((w2) => w2.status === "broadcast" && now() - w2.sentAt < 18e4)) return;
     const w = db.withdraws.slice().reverse().find((x) => x.status === "pending" && x.amount <= WD_AUTO_MAX);
     if (!w) return;
     const amt = +(w.amount - WD_FEE).toFixed(9);
@@ -541,8 +488,7 @@ async function processWithdraws() {
       setWd(w.id, { status: "failed", lastError: "amount below fee" });
       return;
     }
-    const treasuryBalance = await payout.balance();
-    if (treasuryBalance < amt + 0.1) {
+    if (await payout.balance() < amt + 0.1) {
       console.warn("treasury balance too low for withdraw", w.id);
       return;
     }
@@ -550,29 +496,17 @@ async function processWithdraws() {
     try {
       const r = await payout.send(parseAddress(w.toAddress), amt, "Espalls withdraw");
       setWd(w.id, { status: r.confirmed ? "sent" : "broadcast", sentAmount: amt, seqno: r.seqno, sentAt: now() });
-      payoutRetryAt = 0;
-      payoutBackoffMs = 15000;
-      console.log("withdraw broadcast", w.id, amt, "->", w.toAddress);
-      tell(w.userId, r.confirmed ? "✅ Withdrawal sent: " + amt + " TON" : "⏳ Withdrawal broadcast: " + amt + " TON; awaiting blockchain confirmation.");
+      console.log("withdraw sent", w.id, amt, "->", w.toAddress);
+      tell(w.userId, `✅ Withdrawal sent: ${amt} TON`);
     } catch (e) {
       console.error("withdraw error", w.id, e.message);
-      if (e.status === 429 || /\b429\b/.test(e.message)) {
-        payoutRetryAt = now() + payoutBackoffMs;
-        payoutBackoffMs = Math.min(300000, payoutBackoffMs * 2);
-      }
       if (e.definite) {
         const tries = (w.tries || 0) + 1;
         setWd(w.id, { status: tries >= 5 ? "failed" : "pending", tries, lastError: e.message });
-      } else {
-        setWd(w.id, { status: "check", lastError: e.message });
-      }
+      } else setWd(w.id, { status: "check", lastError: e.message });
     }
   } catch (e) {
     console.error("processWithdraws", e.message);
-    if (e.status === 429 || /\b429\b/.test(e.message)) {
-      payoutRetryAt = now() + payoutBackoffMs;
-      payoutBackoffMs = Math.min(300000, payoutBackoffMs * 2);
-    }
   } finally {
     paying = false;
   }
@@ -591,98 +525,37 @@ function codeFor(db, uid) {
   return c;
 }
 let scanning = false;
-let depositRetryAt = 0;
-let depositBackoffMs = 60000;
 async function scanDeposits() {
-  if (scanning) return false;
-  if (now() < depositRetryAt) return false;
+  if (scanning) return true;
   scanning = true;
   try {
     const headers = {};
     if (process.env.TONAPI_KEY) headers.Authorization = `Bearer ${process.env.TONAPI_KEY}`;
-    const primary = await fetch(`${TONAPI}/blockchain/accounts/${encodeURIComponent(TREASURY)}/transactions?limit=100`, { headers });
-    let txs = [];
-    if (primary.ok) {
-      txs = ((await primary.json()).transactions || []).slice().reverse();
-    } else if (primary.status === 429 || primary.status >= 500) {
-      // TonAPI's unauthenticated quota can be exhausted. Fall back to TON Center
-      // so confirmed incoming TON deposits continue to be reconciled.
-      const fallbackHeaders = {};
-      if (process.env.TONCENTER_API_KEY) fallbackHeaders["X-API-Key"] = process.env.TONCENTER_API_KEY;
-      const centerBase = process.env.TONCENTER_URL || "https://toncenter.com/api/v2";
-      const fallback = await fetch(`${centerBase}/getTransactions?address=${encodeURIComponent(TREASURY)}&limit=100`, { headers: fallbackHeaders });
-      if (!fallback.ok) {
-        const error = new Error("tonapi " + primary.status + "; toncenter " + fallback.status);
-        error.status = fallback.status;
-        const retryAfter = Number(fallback.headers.get("retry-after") || primary.headers.get("retry-after") || 0);
-        error.retryAfterMs = retryAfter > 0 ? retryAfter * 1000 : 0;
-        throw error;
-      }
-      const centerData = await fallback.json();
-      if (centerData.ok !== true || !Array.isArray(centerData.result)) throw new Error("toncenter returned an invalid transaction response");
-      txs = centerData.result.slice().reverse();
-      console.warn("Deposit scanner using TON Center fallback after TonAPI", primary.status);
-    } else {
-      const error = new Error("tonapi " + primary.status);
-      error.status = primary.status;
-      const retryAfter = Number(primary.headers.get("retry-after") || 0);
-      error.retryAfterMs = retryAfter > 0 ? retryAfter * 1000 : 0;
-      throw error;
-    }
+    const r = await fetch(`${TONAPI}/blockchain/accounts/${TREASURY}/transactions?limit=100`, { headers });
+    if (!r.ok) throw new Error("tonapi " + r.status);
+    const txs = ((await r.json()).transactions || []).slice().reverse();
     const db = loadDB();
     const done = [];
     for (const tx of txs) {
-      const hash = tx.hash || tx.transaction_id?.hash;
+      const hash = tx.hash;
       if (!hash || db.processedTx[hash]) continue;
       const m = tx.in_msg;
       if (!m || !m.source) continue;
       if (m.bounced) continue;
+      // allow aborted (e.g. first deposit to uninit wallet) if value was credited
       const nano = BigInt(m.value || 0);
       if (nano <= 0n) continue;
-      if (tx.success === false || tx.aborted) continue;
+      if (tx.success === false && !tx.aborted) continue;
       const ton = Number(nano) / 1e9;
-      const decoded = m.decoded_body;
-      const memoCandidates = [
-        typeof decoded === "string" ? decoded : "",
-        decoded?.text,
-        decoded?.comment,
-        decoded?.value,
-        m.message,
-        m.comment
-      ].filter((v) => typeof v === "string").map((v) => v.trim().toUpperCase());
-      // TonAPI may omit decoded_body for a valid TON comment. Decode the
-      // standard op=0 text comment from raw_body as a safe fallback.
-      if (typeof m.raw_body === "string" && m.raw_body) {
-        try {
-          const cells = Cell.fromBoc(Buffer.from(m.raw_body, "base64"));
-          if (cells.length) {
-            const body = cells[0].beginParse();
-            if (body.remainingBits >= 32 && body.loadUint(32) === 0) {
-              const rawComment = body.loadStringTail().trim().toUpperCase();
-              if (rawComment) memoCandidates.push(rawComment);
-            }
-          }
-        } catch {}
-      }
-      const memo = memoCandidates.find((v) => /^[A-Z0-9]{6}$/.test(v) && db.depositCodes[v]);
-      const owner = memo ? db.depositCodes[memo].userId : null;
-      const from = typeof m.source === "string" ? m.source : m.source.address;
+      const text = String(m.decoded_body?.text || m.message || "").trim().toUpperCase();
+      const owner = (text.match(/[A-Z0-9]{4,8}/g) || []).map((t) => db.depositCodes[t]?.userId).find(Boolean);
       if (!owner) {
-        if (!db.unmatched.some((x) => x.hash === hash)) {
-          db.unmatched.push({ hash, from, ton, comment: memoCandidates.join(" "), reason: "missing_or_invalid_memo", at: now() });
-        }
-        continue;
-      }
-      // TonConnect's requested value can arrive a few fractions of a milliton lower after wallet/network fees.
-      if (ton + 0.001 < MIN_DEPOSIT) {
-        db.processedTx[hash] = { userId: owner, ton, status: "below_minimum", at: now() };
-        if (!db.unmatched.some((x) => x.hash === hash)) {
-          db.unmatched.push({ hash, from, ton, comment: memo, reason: "below_minimum_deposit", userId: owner, at: now() });
-        }
+        db.processedTx[hash] = { unmatched: true, ton, at: now() };
+        db.unmatched.push({ hash, from: m.source.address, ton, comment: text, at: now() });
         continue;
       }
       db.balances[owner] = +((db.balances[owner] || 0) + ton).toFixed(9);
-      db.processedTx[hash] = { userId: owner, ton, status: "credited", at: now() };
+      db.processedTx[hash] = { userId: owner, ton, at: now() };
       done.push({ owner, ton });
     }
     if (done.length) saveDB(db);
@@ -697,17 +570,9 @@ async function scanDeposits() {
         }).catch(() => {
         });
     }
-    depositBackoffMs = 15000;
-    depositRetryAt = 0;
     return true;
   } catch (e) {
     console.error("scanDeposits", e.message);
-    if (e.status === 429 || /\b429\b/.test(e.message)) {
-      const waitMs = Math.max(depositBackoffMs, Number(e.retryAfterMs) || 0);
-      depositRetryAt = now() + waitMs;
-      depositBackoffMs = Math.min(900000, Math.max(60000, depositBackoffMs * 2));
-      console.warn("TonAPI rate limited; deposit scanner paused for", Math.ceil(waitMs / 1000), "seconds");
-    }
     return false;
   } finally {
     scanning = false;
@@ -753,7 +618,7 @@ app.get("/api/leaderboard", (req, res) => {
   const all = rankTop(board, 1e5);
   const u = verifyInitData(req.headers["x-tg-init"]);
   const me = u ? all.find((x) => x.uid === "tg_" + u.id) : ALLOW_INSECURE ? all.find((x) => x.uid === req.headers["x-user-id"]) : null;
-  res.json({ month: m, top: all.slice(0, 100).map(({ rank, name, pts }) => ({ rank, name, pts })), me: me ? { rank: me.rank, pts: me.pts } : null });
+  res.json({ month: m, top: all.slice(0, 100).map(({ rank, uid, name, pts }) => ({ rank, name: maskName(name), pts, photo: board[uid].photo || null })), me: me ? { rank: me.rank, pts: me.pts } : null });
 });
 function depositInfo(req, res) {
   const db = loadDB();
@@ -765,80 +630,31 @@ app.post("/api/deposit/info", authUser, depositInfo);
 app.post("/api/deposit/code", authUser, depositInfo);
 app.post("/api/deposit/sync", authUser, async (req, res) => {
   const ok = await scanDeposits();
-  const retryAfterMs = Math.max(0, depositRetryAt - now());
-  res.json({
-    ok,
-    balance: balanceOf(req.uid),
-    retryAfterMs: retryAfterMs || undefined,
-    error: ok ? undefined : retryAfterMs ? "chain lookup rate limited; retry shortly" : "chain lookup failed"
-  });
-});
-app.post("/api/wallet/connect", authUser, (req, res) => {
-  const { address, network } = req.body || {};
-  if (!address) {
-    const db = loadDB();
-    db.users[req.uid] ||= { name: req.uname, created: now() };
-    delete db.users[req.uid].walletAddress;
-    delete db.users[req.uid].walletNetwork;
-    saveDB(db);
-    return res.json({ ok: true, connected: false });
-  }
-  if (String(network) !== "-239") return res.status(400).json({ error: "Please connect a TON mainnet wallet" });
-  let addr;
-  try { addr = parseAddress(address); } catch { addr = null; }
-  if (!addr) return res.status(400).json({ error: "Invalid connected wallet address" });
-  const db = loadDB();
-  db.users[req.uid] ||= { name: req.uname, created: now() };
-  db.users[req.uid].walletAddress = addr.toString({ bounceable: false });
-  db.users[req.uid].walletNetwork = "-239";
-  db.users[req.uid].walletConnectedAt = now();
-  saveDB(db);
-  res.json({ ok: true, connected: true, address: db.users[req.uid].walletAddress });
-});
-app.get("/api/wallet", authUser, (req, res) => {
-  const u = loadDB().users[req.uid] || {};
-  res.json({ connected: !!u.walletAddress, address: u.walletAddress || null, network: u.walletNetwork || null });
+  res.json({ ok, balance: balanceOf(req.uid), error: ok ? void 0 : "chain lookup failed" });
 });
 app.post("/api/withdraw", authUser, (req, res) => {
-  const { amount, walletAddress, network } = req.body || {};
+  const { amount, toAddress } = req.body || {};
   const amt = Math.round(Number(amount) * 1e9) / 1e9;
-  if (!(amt > 0)) return res.status(400).json({ error: "Invalid amount" });
-  if (String(network) !== "-239") return res.status(400).json({ error: "Connect your TON mainnet wallet before requesting a withdrawal" });
-  const addr = parseAddress(walletAddress);
-  if (!addr || addr.workChain !== 0) return res.status(400).json({ error: "The currently connected TON wallet address is invalid" });
-
-  // Bind the live TonConnect account and snapshot its address in the same DB write.
-  // This prevents a delayed wallet-change callback from making a withdrawal use a stale address.
-  const db = loadDB();
-  db.users[req.uid] ||= { name: req.uname, created: now() };
-  const user = db.users[req.uid];
-  user.walletAddress = addr.toString({ bounceable: false });
-  user.walletNetwork = "-239";
-  user.walletConnectedAt = now();
-
-  const wc = db.config;
+  const addr = parseAddress(toAddress);
+  if (!addr || !(amt > 0)) return res.status(400).json({ error: "Invalid address or amount" });
+  const wc = loadDB().config;
   if (!wc.withdrawOpen) return res.status(400).json({ error: "Withdrawals are temporarily closed" });
   if (amt < wc.withdrawMin) return res.status(400).json({ error: `Minimum withdraw is ${wc.withdrawMin}` });
   if (amt > wc.withdrawMax) return res.status(400).json({ error: `Maximum withdraw is ${wc.withdrawMax}` });
-  if (db.withdraws.some((w) => w.userId === req.uid && ["pending", "sending", "check"].includes(w.status)))
+  const db0 = loadDB();
+  if (db0.withdraws.some((w) => w.userId === req.uid && ["pending", "sending", "check"].includes(w.status)))
     return res.status(400).json({ error: "You already have a withdrawal in progress" });
-  const currentBalance = Number(db.balances[req.uid] || 0);
-  if (currentBalance + 1e-12 < amt) return res.status(400).json({ error: "Insufficient balance" });
-
-  db.balances[req.uid] = Math.max(0, +(currentBalance - amt).toFixed(9));
-  const item = {
-    id: "wd_" + now() + "_" + crypto.randomBytes(3).toString("hex"),
-    userId: req.uid,
-    amount: amt,
-    toAddress: user.walletAddress,
-    walletNetwork: "-239",
-    status: "pending",
-    created: now()
-  };
-  db.withdraws.unshift(item);
-  saveDB(db);
-  setTimeout(processWithdraws, 100);
-  res.json({ ok: true, request: item, balance: db.balances[req.uid], auto: !!payout && amt <= WD_AUTO_MAX });
+  try {
+    move(req.uid, -amt, "withdraw");
+    const db = loadDB();
+    const item = { id: "wd_" + now() + "_" + crypto.randomBytes(3).toString("hex"), userId: req.uid, amount: amt, toAddress: addr.toString({ bounceable: false }), status: "pending", created: now() };
+    db.withdraws.unshift(item);
+    saveDB(db);
+    setTimeout(processWithdraws, 100);
+    res.json({ ok: true, request: item, balance: balanceOf(req.uid), auto: !!payout && amt <= WD_AUTO_MAX });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
 });
 app.get("/api/withdraws", authUser, (req, res) => res.json({ items: loadDB().withdraws.filter((w) => w.userId === req.uid).slice(0, 5).map(({ id, amount, status, created, sentAmount }) => ({ id, amount, status, created, sentAmount })) }));
 app.get("/api/admin/arena", authAdmin, (req, res) => {
@@ -863,16 +679,11 @@ app.post("/api/admin/arena/settings", authAdmin, (req, res) => {
     const sec = Math.round(Number(d.countdownSeconds));
     if (sec >= 5 && sec <= 3600) S.countdownSec = sec;
   }
+  if (d.botEnabled != null) S.botOn = !!d.botEnabled;
+  if (d.botAmount != null) S.botAmount = Number(d.botAmount) || 0.01;
+  if (d.botUnlimited != null) S.botUnlimited = !!d.botUnlimited;
   if (d.alwaysOpen != null) S.alwaysOpen = !!d.alwaysOpen;
   const db = loadDB();
-  if (d.botEnabled != null) S.botOn = db.config.botEnabled = !!d.botEnabled;
-  if (d.botAmount != null) {
-    const amount = Number(d.botAmount);
-    if (!Number.isFinite(amount) || amount < 0.01 || amount > 1e5)
-      return res.status(400).json({ error: "Invalid bot amount" });
-    S.botAmount = db.config.botAmount = amount;
-  }
-  if (d.botUnlimited != null) S.botUnlimited = db.config.botUnlimited = !!d.botUnlimited;
   if (d.commissionArena != null) db.config.commissionArena = Number(d.commissionArena);
   if (d.arenaMinBet != null) db.config.arenaMinBet = Math.max(0.01, Number(d.arenaMinBet));
   if (d.arenaMaxBet != null) db.config.arenaMaxBet = Number(d.arenaMaxBet);
@@ -909,68 +720,6 @@ app.post("/api/admin/bonus", authAdmin, (req, res) => {
   note("bonus", `بونوس همگانی ${amount} به ${n} کاربر`);
   res.json({ ok: true, users: n, amount });
 });
-app.post("/api/admin/bonus/players", authAdmin, (req, res) => {
-  const amount = Number(req.body?.amount);
-  if (!(amount > 0)) return res.status(400).json({ error: "amount must be > 0" });
-  const db = loadDB();
-  const playedUsers = new Set();
-  for (const board of Object.values(db.lb || {})) {
-    for (const [uid, stats] of Object.entries(board || {})) {
-      if (String(uid).startsWith("tg_") && Number(stats?.played || 0) > 0) playedUsers.add(uid);
-    }
-  }
-  let n = 0;
-  for (const uid of playedUsers) {
-    db.balances[uid] = +((db.balances[uid] || 0) + amount).toFixed(9);
-    n++;
-  }
-  saveDB(db);
-  note("bonus", "بونوس بازیکنان " + amount + " به " + n + " بازیکن دارای سابقه بازی");
-  res.json({ ok: true, users: n, amount, type: "players" });
-});
-function saveAdminBalanceSnapshot(label) {
-  const snapshot = DB_FILE + "." + label + "." + now();
-  if (fs.existsSync(DB_FILE)) fs.copyFileSync(DB_FILE, snapshot);
-  return path.basename(snapshot);
-}
-app.post("/api/admin/balances/zero-all", authAdmin, (req, res) => {
-  const db = loadDB();
-  const snapshot = saveAdminBalanceSnapshot("pre-zero");
-  const ids = new Set([...Object.keys(db.balances || {}), ...Object.keys(db.users || {})]);
-  let users = 0;
-  let previousTotal = 0;
-  for (const uid of ids) {
-    if (!String(uid).startsWith("tg_")) continue;
-    const old = Number(db.balances[uid] || 0);
-    if (!Number.isFinite(old)) continue;
-    previousTotal += old;
-    db.balances[uid] = 0;
-    users++;
-  }
-  saveDB(db);
-  note("admin_balance", "صفرسازی همگانی موجودی TON برای " + users + " کاربر");
-  res.json({ ok: true, users, previousTotal: +previousTotal.toFixed(9), snapshot });
-});
-app.post("/api/admin/balances/deduct-all", authAdmin, (req, res) => {
-  const amount = Number(req.body?.amount);
-  if (!(amount > 0) || !Number.isFinite(amount)) return res.status(400).json({ error: "amount must be > 0" });
-  const db = loadDB();
-  const ids = new Set([...Object.keys(db.balances || {}), ...Object.keys(db.users || {})]);
-  let users = 0;
-  let deducted = 0;
-  for (const uid of ids) {
-    if (!String(uid).startsWith("tg_")) continue;
-    const old = Math.max(0, Number(db.balances[uid] || 0));
-    if (!Number.isFinite(old)) continue;
-    const next = Math.max(0, old - amount);
-    deducted += old - next;
-    db.balances[uid] = +next.toFixed(9);
-    users++;
-  }
-  saveDB(db);
-  note("admin_balance", "کسر همگانی " + amount + " TON از " + users + " کاربر؛ کسر واقعی " + deducted.toFixed(9));
-  res.json({ ok: true, users, amount, deducted: +deducted.toFixed(9) });
-});
 app.get("/api/admin/users", authAdmin, (req, res) => {
   const db = loadDB();
   const items = Object.keys(db.users || {}).map((uid) => ({
@@ -991,8 +740,6 @@ app.get("/api/admin/dashboard", authAdmin, (req, res) => {
       arenaMinBet: db.config.arenaMinBet,
       arenaMaxBet: db.config.arenaMaxBet,
       countdownSec: S.countdownSec,
-      botEnabled: S.botOn,
-      botAmount: S.botAmount,
       withdrawOpen: db.config.withdrawOpen,
       withdrawMin: db.config.withdrawMin,
       withdrawMax: db.config.withdrawMax,
@@ -1083,7 +830,7 @@ app.post("/api/admin/withdraws/:id", authAdmin, (req, res) => {
   } else if (a === "refund" && ["pending", "failed", "check"].includes(w.status)) {
     db.balances[w.userId] = +((db.balances[w.userId] || 0) + w.amount).toFixed(9);
     w.status = "refunded";
-    } else return res.status(400).json({ error: "action not allowed in status " + w.status });
+  } else return res.status(400).json({ error: "action not allowed in status " + w.status });
   saveDB(db);
   res.json({ ok: true, item: w });
 });
@@ -1103,7 +850,7 @@ app.post("/telegram/webhook", express.json(), (req, res) => {
       text: `سلام ${name} 👋\n\nبه ربات Espalls Arena خوش آمدید.\nبازی کن، جایزه بگیر و در لیدربرد رقابت کن.`,
       reply_markup: {
         inline_keyboard: [
-          [{ text: "🎮 شروع بازی", web_app: { url: (() => { const u = new URL(MINIAPP_URL); u.searchParams.set("v", "20261220-3"); return u.toString(); })() } }],
+          [{ text: "🎮 شروع بازی", web_app: { url: MINIAPP_URL } }],
           [{ text: "📢 کانال", url: CHANNEL_URL }, { text: "💬 پشتیبانی", url: SUPPORT_URL }]
         ]
       }
@@ -1120,11 +867,16 @@ app.post("/telegram/webhook", express.json(), (req, res) => {
 
 async function setupTelegram() {
   if (!BOT_TOKEN) return;
+  const base = process.env.PUBLIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN
+    ? `https://${(process.env.PUBLIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN).replace(/^https?:\/\//, "")}`
+    : "";
+  // Railway provides RAILWAY_PUBLIC_DOMAIN without scheme sometimes
   let hook = process.env.WEBHOOK_URL || "";
   if (!hook && process.env.RAILWAY_PUBLIC_DOMAIN) {
     hook = `https://${process.env.RAILWAY_PUBLIC_DOMAIN}/telegram/webhook`;
   }
   if (!hook) {
+    // try from common railway service domain pattern - skip if unknown
     console.warn("WEBHOOK_URL not set — set WEBHOOK_URL=https://YOUR-DOMAIN/telegram/webhook for welcome message");
     return;
   }
@@ -1136,32 +888,16 @@ async function setupTelegram() {
     });
     const j = await r.json();
     console.log("Telegram webhook", j.ok ? "OK " + hook : JSON.stringify(j));
-    const menuUrl = new URL(MINIAPP_URL);
-    menuUrl.searchParams.set("v", "20261220-3");
-    const menu = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/setChatMenuButton`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        menu_button: {
-          type: "web_app",
-          text: "🎮 شروع بازی",
-          web_app: { url: menuUrl.toString() }
-        }
-      })
-    });
-    const menuResult = await menu.json();
-    console.log("Telegram Mini App menu", menuResult.ok ? "OK" : JSON.stringify(menuResult));
   } catch (e) {
     console.error("setWebhook", e.message);
   }
 }
 
 app.listen(PORT, () => {
-  zeroAllUserBalancesOnce();
   if (!BOT_TOKEN && !ALLOW_INSECURE) console.warn("WARNING: BOT_TOKEN is empty - every user request will be rejected (401)");
-  setInterval(scanDeposits, 6e4);
+  setInterval(scanDeposits, 8e3);
   scanDeposits();
-  initPayout().then(() => setInterval(processWithdraws, 3e4));
+  initPayout().then(() => setInterval(processWithdraws, 1e4));
   setupTelegram();
   ensureEvent();
   housekeeping();
