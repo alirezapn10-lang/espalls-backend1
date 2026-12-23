@@ -23,77 +23,84 @@ export function parseAddress(a) {
 
 export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
   const words = mnemonic.trim().split(/\s+/).filter(Boolean);
-  if (words.length !== 24 && words.length !== 12) {
-    throw new Error(`Invalid mnemonic length: ${words.length} words (need 12 or 24)`);
+
+  if (words.length !== 12 && words.length !== 24) {
+    throw new Error(`Invalid mnemonic length: ${words.length} (need 12 or 24)`);
   }
 
-  const kp = await mnemonicToPrivateKey(words);
+  let kp;
+  try {
+    kp = await mnemonicToPrivateKey(words);
+  } catch (e) {
+    throw new Error("Failed to derive key from mnemonic: " + e.message);
+  }
+
   const target = Address.parse(treasury);
 
-  // لیست نسخه‌هایی که امتحان می‌کنیم (به ترتیب احتمال)
-  const tryList = [
+  const tryCreate = [
     // V5 با walletId مخصوص MyTonWallet / Tonkeeper (mainnet)
-    () => WalletContractV5R1.create({
-      workchain: 0,
-      publicKey: kp.publicKey,
-      walletId: { networkGlobalId: -239 }   // mainnet
-    }),
-    // V5 پیش‌فرض کتابخانه
-    () => WalletContractV5R1.create({
-      workchain: 0,
-      publicKey: kp.publicKey
-    }),
-    // V4R2 (رایج‌ترین)
-    () => WalletContractV4.create({
-      workchain: 0,
-      publicKey: kp.publicKey
-    }),
+    () =>
+      WalletContractV5R1.create({
+        workchain: 0,
+        publicKey: kp.publicKey,
+        walletId: { networkGlobalId: -239 }
+      }),
+    // V5 پیش‌فرض
+    () =>
+      WalletContractV5R1.create({
+        workchain: 0,
+        publicKey: kp.publicKey
+      }),
+    // V4R2
+    () =>
+      WalletContractV4.create({
+        workchain: 0,
+        publicKey: kp.publicKey
+      }),
     // V3R2
-    () => WalletContractV3R2.create({
-      workchain: 0,
-      publicKey: kp.publicKey
-    }),
+    () =>
+      WalletContractV3R2.create({
+        workchain: 0,
+        publicKey: kp.publicKey
+      }),
     // V3R1
-    () => WalletContractV3R1.create({
-      workchain: 0,
-      publicKey: kp.publicKey
-    }),
+    () =>
+      WalletContractV3R1.create({
+        workchain: 0,
+        publicKey: kp.publicKey
+      })
   ];
 
   let wallet = null;
   const derived = [];
 
-  for (const create of tryList) {
+  for (const create of tryCreate) {
     try {
       const w = create();
       const addr = w.address;
       derived.push({
-        bounceable: addr.toString({ bounceable: true }),
         nonBounceable: addr.toString({ bounceable: false }),
-        raw: addr.toRawString()
+        bounceable: addr.toString({ bounceable: true })
       });
 
       if (addr.equals(target)) {
         wallet = w;
         break;
       }
-    } catch (e) {
-      // رد می‌شیم
-    }
+    } catch {}
   }
 
   if (!wallet) {
-    console.error("=== آدرس‌هایی که از عبارت بازیابی ساخته شدن ===");
+    console.error("=== آدرس‌های ساخته‌شده از TREASURY_MNEMONIC ===");
     derived.forEach((d, i) => {
-      console.error(`#${i + 1}:`);
-      console.error(`  UQ (non-bounce): ${d.nonBounceable}`);
-      console.error(`  EQ (bounce)    : ${d.bounceable}`);
+      console.error(`#${i + 1}  UQ: ${d.nonBounceable}`);
+      console.error(`       EQ: ${d.bounceable}`);
     });
-    console.error("آدرس هدف (TREASURY_ADDRESS):", target.toString({ bounceable: false }));
+    console.error("آدرس هدف:", target.toString({ bounceable: false }));
     throw new Error("TREASURY_MNEMONIC does not belong to TREASURY_ADDRESS");
   }
 
-  console.log("Matched wallet address:", wallet.address.toString({ bounceable: false }));
+  console.log("Auto-withdraw matched:", wallet.address.toString({ bounceable: false }));
 
   const H = { "content-type": "application/json" };
   if (apiKey) H.Authorization = `Bearer ${apiKey}`;
