@@ -538,55 +538,86 @@ function codeFor(db, uid) {
   return c;
 }
 let scanning = false;
+let scanBackoffUntil = 0;
 async function scanDeposits() {
-  if (scanning) return true;
+  if (scanning) return;
+  if (Date.now() < scanBackoffUntil) return;
+
   scanning = true;
   try {
     const headers = {};
-    if (process.env.TONAPI_KEY) headers.Authorization = `Bearer ${process.env.TONAPI_KEY}`;
-    const r = await fetch(`${TONAPI}/blockchain/accounts/${TREASURY}/transactions?limit=100`, { headers });
+    if (process.env.TONAPI_KEY) {
+      headers.Authorization = `Bearer ${process.env.TONAPI_KEY}`;
+    }
+
+    const r = await fetch(
+      `${TONAPI}/blockchain/accounts/${TREASURY}/transactions?limit=50`,
+      { headers }
+    );
+
+    if (r.status === 429) {
+      scanBackoffUntil = Date.now() + 50_000;
+      console.warn("scanDeposits rate limited (429), backing off 50s");
+      return;
+    }
+
     if (!r.ok) throw new Error("tonapi " + r.status);
+
     const txs = ((await r.json()).transactions || []).slice().reverse();
     const db = loadDB();
     const done = [];
+
     for (const tx of txs) {
       const hash = tx.hash;
       if (!hash || db.processedTx[hash]) continue;
       const m = tx.in_msg;
       if (!m || !m.source) continue;
       if (m.bounced) continue;
-      // allow aborted (e.g. first deposit to uninit wallet) if value was credited
+
       const nano = BigInt(m.value || 0);
       if (nano <= 0n) continue;
       if (tx.success === false && !tx.aborted) continue;
+
       const ton = Number(nano) / 1e9;
       const text = String(m.decoded_body?.text || m.message || "").trim().toUpperCase();
-      const owner = (text.match(/[A-Z0-9]{4,8}/g) || []).map((t) => db.depositCodes[t]?.userId).find(Boolean);
+      const owner = (text.match(/[A-Z0-9]{4,8}/g) || [])
+        .map((t) => db.depositCodes[t]?.userId)
+        .find(Boolean);
+
       if (!owner) {
         db.processedTx[hash] = { unmatched: true, ton, at: now() };
-        db.unmatched.push({ hash, from: m.source.address, ton, comment: text, at: now() });
+        db.unmatched.push({
+          hash,
+          from: m.source.address,
+          ton,
+          comment: text,
+          at: now()
+        });
         continue;
       }
+
       db.balances[owner] = +((db.balances[owner] || 0) + ton).toFixed(9);
       db.processedTx[hash] = { userId: owner, ton, at: now() };
       done.push({ owner, ton });
     }
-    if (done.length) saveDB(db);
-    else if (txs.length) saveDB(db);
+
+    if (done.length || txs.length) saveDB(db);
+
     for (const d of done) {
       console.log("deposit credited", d.owner, d.ton);
-      if (BOT_TOKEN && d.owner.startsWith("tg_"))
+      if (BOT_TOKEN && d.owner.startsWith("tg_")) {
         fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chat_id: d.owner.slice(3), text: `✅ Deposit received: +${d.ton} GRAM` })
-        }).catch(() => {
-        });
+          body: JSON.stringify({
+            chat_id: d.owner.slice(3),
+            text: `✅ Deposit received: +${d.ton} GRAM`
+          })
+        }).catch(() => {});
+      }
     }
-    return true;
   } catch (e) {
     console.error("scanDeposits", e.message);
-    return false;
   } finally {
     scanning = false;
   }
@@ -1002,7 +1033,7 @@ async function setupTelegram() {
 
 app.listen(PORT, () => {
   if (!BOT_TOKEN && !ALLOW_INSECURE) console.warn("WARNING: BOT_TOKEN is empty - every user request will be rejected (401)");
-  setInterval(scanDeposits, 8e3);
+  setInterval(scanDeposits, 15_000);
   scanDeposits();
   initPayout().then(() => setInterval(processWithdraws, 1e4));
   setupTelegram();
