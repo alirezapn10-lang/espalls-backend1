@@ -22,7 +22,7 @@ function loadDB() {
       withdraws: [],
       depositCodes: {},
       arena_rounds: [],
-      config: { commissionArena: 5, arenaMinBet: 0.01, arenaMaxBet: 50 }
+      config: { commissionArena: 5, arenaMinBet: 0.01, arenaMaxBet: 50, botEnabled: true, botAmount: 0.01 }
     };
     fs.writeFileSync(DB_FILE, JSON.stringify(init, null, 2));
     return init;
@@ -34,6 +34,10 @@ function loadDB() {
   db.withdraws ||= [];
   db.depositCodes ||= {};
   db.arena_rounds ||= [];
+  db.config ||= {};
+  if (db.config.botEnabled == null) db.config.botEnabled = true;
+  if (db.config.botAmount == null) db.config.botAmount = 0.01;
+
   db.unmatched ||= [];
   db.lb ||= {};
   db.lbClosed ||= {};
@@ -89,6 +93,12 @@ const S = {
   played: 0
 };
 const watchers = /* @__PURE__ */ new Set();
+try {
+  const _c = loadDB().config || {};
+  if (_c.botEnabled != null) S.botOn = !!_c.botEnabled;
+  if (_c.botAmount != null) S.botAmount = Number(_c.botAmount) || 0.01;
+} catch {}
+
 function clearTimers() {
   S.timers.forEach(clearTimeout);
   S.timers = [];
@@ -399,6 +409,9 @@ function recordRound(w) {
   const evOn = ev && ev.status === "running" && now() >= ev.startedAt && now() < ev.endsAt;
   for (const e of S.entries) {
     if (e.uid === BOT) continue;
+    const uRec = db.users[e.uid] ||= { id: e.uid, name: e.name, created: now() };
+    uRec.name = e.name;
+    uRec.played = (uRec.played || 0) + 1;
     const p = board[e.uid] ||= { name: e.name, pts: 0, played: 0, wagered: 0 };
     p.name = e.name;
     p.played++;
@@ -680,13 +693,15 @@ app.post("/api/admin/arena/settings", authAdmin, (req, res) => {
     if (sec >= 5 && sec <= 3600) S.countdownSec = sec;
   }
   if (d.botEnabled != null) S.botOn = !!d.botEnabled;
-  if (d.botAmount != null) S.botAmount = Number(d.botAmount) || 0.01;
+  if (d.botAmount != null) S.botAmount = Math.max(0.01, Number(d.botAmount) || 0.01);
   if (d.botUnlimited != null) S.botUnlimited = !!d.botUnlimited;
   if (d.alwaysOpen != null) S.alwaysOpen = !!d.alwaysOpen;
   const db = loadDB();
   if (d.commissionArena != null) db.config.commissionArena = Number(d.commissionArena);
   if (d.arenaMinBet != null) db.config.arenaMinBet = Math.max(0.01, Number(d.arenaMinBet));
   if (d.arenaMaxBet != null) db.config.arenaMaxBet = Number(d.arenaMaxBet);
+  if (d.botEnabled != null) db.config.botEnabled = S.botOn;
+  if (d.botAmount != null) db.config.botAmount = S.botAmount;
   saveDB(db);
   maybeBot();
   res.json({ ok: true, state: view() });
@@ -720,6 +735,87 @@ app.post("/api/admin/bonus", authAdmin, (req, res) => {
   note("bonus", `بونوس همگانی ${amount} به ${n} کاربر`);
   res.json({ ok: true, users: n, amount });
 });
+
+app.post("/api/admin/zero-all", authAdmin, (req, res) => {
+  const db = loadDB();
+  let n = 0;
+  for (const uid of Object.keys(db.balances || {})) {
+    if (!String(uid).startsWith("tg_")) continue;
+    if ((db.balances[uid] || 0) !== 0) {
+      db.balances[uid] = 0;
+      n++;
+    }
+  }
+  saveDB(db);
+  res.json({ ok: true, users: n });
+});
+app.post("/api/admin/debit-all", authAdmin, (req, res) => {
+  const amount = Number(req.body?.amount);
+  if (!(amount > 0)) return res.status(400).json({ error: "amount must be > 0" });
+  const db = loadDB();
+  let n = 0;
+  for (const uid of Object.keys(db.balances || {})) {
+    if (!String(uid).startsWith("tg_")) continue;
+    const cur = db.balances[uid] || 0;
+    if (cur <= 0) continue;
+    db.balances[uid] = +Math.max(0, cur - amount).toFixed(9);
+    n++;
+  }
+  saveDB(db);
+  res.json({ ok: true, users: n, amount });
+});
+app.post("/api/admin/bonus-players", authAdmin, (req, res) => {
+  const amount = Number(req.body?.amount);
+  if (!(amount > 0)) return res.status(400).json({ error: "amount must be > 0" });
+  const db = loadDB();
+  let n = 0;
+  for (const [uid, u] of Object.entries(db.users || {})) {
+    if (!String(uid).startsWith("tg_")) continue;
+    const played = Number(u?.played || 0);
+    // also check leaderboard history
+    let lbPlayed = 0;
+    for (const board of Object.values(db.lb || {})) {
+      if (board[uid]?.played) lbPlayed += board[uid].played;
+    }
+    if (played < 1 && lbPlayed < 1) continue;
+    db.balances[uid] = +((db.balances[uid] || 0) + amount).toFixed(9);
+    n++;
+  }
+  saveDB(db);
+  res.json({ ok: true, users: n, amount });
+});
+app.post("/api/admin/wipe-db", authAdmin, (req, res) => {
+  if (req.body?.confirm !== "WIPE") return res.status(400).json({ error: "confirm must be WIPE" });
+  const init = {
+    balances: {},
+    users: {},
+    processedTx: {},
+    withdraws: [],
+    depositCodes: {},
+    arena_rounds: [],
+    unmatched: [],
+    lb: {},
+    lbClosed: {},
+    notes: [],
+    config: {
+      commissionArena: 5,
+      arenaMinBet: 0.01,
+      arenaMaxBet: 50,
+      botEnabled: S.botOn,
+      botAmount: S.botAmount
+    }
+  };
+  saveDB(init);
+  S.entries = [];
+  S.phase = "WAITING";
+  S.hist = [];
+  S.played = 0;
+  S.roundNo = 1;
+  newSeed();
+  maybeBot();
+  res.json({ ok: true, wiped: true });
+});
+
 app.get("/api/admin/users", authAdmin, (req, res) => {
   const db = loadDB();
   const items = Object.keys(db.users || {}).map((uid) => ({
@@ -740,6 +836,8 @@ app.get("/api/admin/dashboard", authAdmin, (req, res) => {
       arenaMinBet: db.config.arenaMinBet,
       arenaMaxBet: db.config.arenaMaxBet,
       countdownSec: S.countdownSec,
+      botEnabled: S.botOn,
+      botAmount: S.botAmount,
       withdrawOpen: db.config.withdrawOpen,
       withdrawMin: db.config.withdrawMin,
       withdrawMax: db.config.withdrawMax,
@@ -787,8 +885,17 @@ app.post("/api/admin/config", authAdmin, (req, res) => {
     const sec = Math.round(Number(d.countdownSec));
     if (sec >= 5 && sec <= 3600) S.countdownSec = sec;
   }
+  if (d.botEnabled != null) {
+    S.botOn = !!d.botEnabled;
+    c.botEnabled = S.botOn;
+  }
+  if (d.botAmount != null) {
+    S.botAmount = Math.max(0.01, Number(d.botAmount) || 0.01);
+    c.botAmount = S.botAmount;
+  }
   saveDB(db);
-  res.json({ ok: true });
+  maybeBot();
+  res.json({ ok: true, botEnabled: S.botOn, botAmount: S.botAmount });
 });
 app.post("/api/admin/event", authAdmin, (req, res) => {
   const a = req.body?.action, db = loadDB();
