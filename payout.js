@@ -1,4 +1,4 @@
-import { mnemonicToPrivateKey } from "@ton/crypto";
+import { mnemonicToPrivateKey, keyPairFromSeed } from "@ton/crypto";
 import {
   WalletContractV3R1,
   WalletContractV3R2,
@@ -10,8 +10,9 @@ import {
   SendMode
 } from "@ton/ton";
 import { Address, beginCell, toNano } from "@ton/core";
-import { HDKey } from "@scure/bip32";
 import { mnemonicToSeedSync } from "@scure/bip39";
+import { hmac } from "@noble/hashes/hmac";
+import { sha512 } from "@noble/hashes/sha2";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -23,41 +24,71 @@ export function parseAddress(a) {
   }
 }
 
+// SLIP-0010 Ed25519 derivation (exactly what MyTonWallet / multichain uses)
+function slip10Ed25519Derive(seed, path) {
+  // Master key
+  let I = hmac(sha512, "ed25519 seed", seed);
+  let IL = I.slice(0, 32);
+  let IR = I.slice(32);
+
+  const segments = path
+    .replace(/^m\/?/, "")
+    .split("/")
+    .filter(Boolean)
+    .map((s) => {
+      const hardened = s.endsWith("'") || s.endsWith("h");
+      const index = parseInt(s.replace(/['h]$/, ""), 10);
+      return hardened ? (index + 0x80000000) >>> 0 : index;
+    });
+
+  for (const index of segments) {
+    const data = new Uint8Array(1 + 32 + 4);
+    data[0] = 0x00;
+    data.set(IL, 1);
+    data[33] = (index >>> 24) & 0xff;
+    data[34] = (index >>> 16) & 0xff;
+    data[35] = (index >>> 8) & 0xff;
+    data[36] = index & 0xff;
+    I = hmac(sha512, IR, data);
+    IL = I.slice(0, 32);
+    IR = I.slice(32);
+  }
+
+  return Buffer.from(IL);
+}
+
 async function deriveKeyPairs(words) {
   const pairs = [];
 
-  // 1) روش استاندارد TON (معمولاً برای ۲۴ کلمه)
+  // 1) روش استاندارد TON (۲۴ کلمه)
   try {
     const kp = await mnemonicToPrivateKey(words);
     pairs.push({ name: "ton-standard", kp });
   } catch {}
 
-  // 2) روش BIP39 + SLIP-0010 مسیر m/44'/607'/0' (MyTonWallet / multichain ۱۲ کلمه)
+  // 2) BIP39 seed + SLIP-0010 Ed25519 (۱۲ کلمه MyTonWallet)
   try {
-    const seed = mnemonicToSeedSync(words.join(" "));
-    const hd = HDKey.fromMasterSeed(seed);
-    const child = hd.derive("m/44'/607'/0'");
-    if (child.privateKey) {
-      // Ed25519 key from the private key bytes
-      const { keyPairFromSeed } = await import("@ton/crypto");
-      const kp = keyPairFromSeed(Buffer.from(child.privateKey));
-      pairs.push({ name: "bip39-m44-607-0", kp });
+    const seed = mnemonicToSeedSync(words.join(" ")); // 64 bytes
+    // مسیرهای رایج
+    const paths = [
+      "m/44'/607'/0'",
+      "m/44'/607'/0'/0'",
+      "m/44'/607'/0'/0'/0'",
+      "m/44'/607'/1'",
+      "m/44'/607'/2'",
+      "m/44'/607'/0'/0",
+      "m/44'/607'/0/0",
+    ];
+    for (const path of paths) {
+      try {
+        const priv = slip10Ed25519Derive(seed, path);
+        const kp = keyPairFromSeed(priv);
+        pairs.push({ name: `slip10-${path}`, kp });
+      } catch {}
     }
   } catch (e) {
-    console.error("bip39 derive error", e.message);
+    console.error("bip39/slip10 error", e.message);
   }
-
-  // 3) بعضی ولت‌ها از m/44'/607'/0'/0'/0' استفاده می‌کنن
-  try {
-    const seed = mnemonicToSeedSync(words.join(" "));
-    const hd = HDKey.fromMasterSeed(seed);
-    const child = hd.derive("m/44'/607'/0'/0'/0'");
-    if (child.privateKey) {
-      const { keyPairFromSeed } = await import("@ton/crypto");
-      const kp = keyPairFromSeed(Buffer.from(child.privateKey));
-      pairs.push({ name: "bip39-m44-607-0-0-0", kp });
-    }
-  } catch {}
 
   return pairs;
 }
