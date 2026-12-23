@@ -10,6 +10,8 @@ import {
   SendMode
 } from "@ton/ton";
 import { Address, beginCell, toNano } from "@ton/core";
+import { HDKey } from "@scure/bip32";
+import { mnemonicToSeedSync } from "@scure/bip39";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -21,6 +23,45 @@ export function parseAddress(a) {
   }
 }
 
+async function deriveKeyPairs(words) {
+  const pairs = [];
+
+  // 1) روش استاندارد TON (معمولاً برای ۲۴ کلمه)
+  try {
+    const kp = await mnemonicToPrivateKey(words);
+    pairs.push({ name: "ton-standard", kp });
+  } catch {}
+
+  // 2) روش BIP39 + SLIP-0010 مسیر m/44'/607'/0' (MyTonWallet / multichain ۱۲ کلمه)
+  try {
+    const seed = mnemonicToSeedSync(words.join(" "));
+    const hd = HDKey.fromMasterSeed(seed);
+    const child = hd.derive("m/44'/607'/0'");
+    if (child.privateKey) {
+      // Ed25519 key from the private key bytes
+      const { keyPairFromSeed } = await import("@ton/crypto");
+      const kp = keyPairFromSeed(Buffer.from(child.privateKey));
+      pairs.push({ name: "bip39-m44-607-0", kp });
+    }
+  } catch (e) {
+    console.error("bip39 derive error", e.message);
+  }
+
+  // 3) بعضی ولت‌ها از m/44'/607'/0'/0'/0' استفاده می‌کنن
+  try {
+    const seed = mnemonicToSeedSync(words.join(" "));
+    const hd = HDKey.fromMasterSeed(seed);
+    const child = hd.derive("m/44'/607'/0'/0'/0'");
+    if (child.privateKey) {
+      const { keyPairFromSeed } = await import("@ton/crypto");
+      const kp = keyPairFromSeed(Buffer.from(child.privateKey));
+      pairs.push({ name: "bip39-m44-607-0-0-0", kp });
+    }
+  } catch {}
+
+  return pairs;
+}
+
 export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
   const words = mnemonic.trim().split(/\s+/).filter(Boolean);
 
@@ -28,42 +69,35 @@ export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
     throw new Error(`Invalid mnemonic length: ${words.length} (need 12 or 24)`);
   }
 
-  let kp;
-  try {
-    kp = await mnemonicToPrivateKey(words);
-  } catch (e) {
-    throw new Error("Failed to derive key from mnemonic: " + e.message);
+  const target = Address.parse(treasury);
+  const keyPairs = await deriveKeyPairs(words);
+
+  if (keyPairs.length === 0) {
+    throw new Error("Could not derive any key from mnemonic");
   }
 
-  const target = Address.parse(treasury);
-
-  const tryCreate = [
-    // V5 با walletId مخصوص MyTonWallet / Tonkeeper (mainnet)
+  const tryCreate = (kp) => [
     () =>
       WalletContractV5R1.create({
         workchain: 0,
         publicKey: kp.publicKey,
         walletId: { networkGlobalId: -239 }
       }),
-    // V5 پیش‌فرض
     () =>
       WalletContractV5R1.create({
         workchain: 0,
         publicKey: kp.publicKey
       }),
-    // V4R2
     () =>
       WalletContractV4.create({
         workchain: 0,
         publicKey: kp.publicKey
       }),
-    // V3R2
     () =>
       WalletContractV3R2.create({
         workchain: 0,
         publicKey: kp.publicKey
       }),
-    // V3R1
     () =>
       WalletContractV3R1.create({
         workchain: 0,
@@ -72,29 +106,36 @@ export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
   ];
 
   let wallet = null;
+  let matchedKp = null;
   const derived = [];
 
-  for (const create of tryCreate) {
-    try {
-      const w = create();
-      const addr = w.address;
-      derived.push({
-        nonBounceable: addr.toString({ bounceable: false }),
-        bounceable: addr.toString({ bounceable: true })
-      });
+  for (const { name, kp } of keyPairs) {
+    for (const create of tryCreate(kp)) {
+      try {
+        const w = create();
+        const addr = w.address;
+        derived.push({
+          method: name,
+          nonBounceable: addr.toString({ bounceable: false }),
+          bounceable: addr.toString({ bounceable: true })
+        });
 
-      if (addr.equals(target)) {
-        wallet = w;
-        break;
-      }
-    } catch {}
+        if (addr.equals(target)) {
+          wallet = w;
+          matchedKp = kp;
+          break;
+        }
+      } catch {}
+    }
+    if (wallet) break;
   }
 
   if (!wallet) {
     console.error("=== آدرس‌های ساخته‌شده از TREASURY_MNEMONIC ===");
     derived.forEach((d, i) => {
-      console.error(`#${i + 1}  UQ: ${d.nonBounceable}`);
-      console.error(`       EQ: ${d.bounceable}`);
+      console.error(`#${i + 1} [${d.method}]`);
+      console.error(`  UQ: ${d.nonBounceable}`);
+      console.error(`  EQ: ${d.bounceable}`);
     });
     console.error("آدرس هدف:", target.toString({ bounceable: false }));
     throw new Error("TREASURY_MNEMONIC does not belong to TREASURY_ADDRESS");
@@ -123,7 +164,7 @@ export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
 
     const transfer = wallet.createTransfer({
       seqno: sq,
-      secretKey: kp.secretKey,
+      secretKey: matchedKp.secretKey,
       sendMode: SendMode.PAY_GAS_SEPARATELY | SendMode.IGNORE_ERRORS,
       messages: [
         internal({
