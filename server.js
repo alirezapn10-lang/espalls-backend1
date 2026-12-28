@@ -4,20 +4,41 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
-import { Address as TonAddress } from "@ton/core";
 
+// Address parser — loaded lazily so boot never crashes on missing ton deps
+let _parseAddress = null;
+async function ensureTonCore() {
+  if (_parseAddress) return _parseAddress;
+  try {
+    const core = await import("@ton/core");
+    _parseAddress = (a) => {
+      try { return core.Address.parse(String(a || "").trim()); } catch { return null; }
+    };
+  } catch (e) {
+    console.error("@ton/core missing:", e.message);
+    _parseAddress = () => null;
+  }
+  return _parseAddress;
+}
 function parseAddress(a) {
-  try { return TonAddress.parse(String(a || "").trim()); } catch { return null; }
+  // sync best-effort: if core not loaded yet, basic base64url check only
+  if (_parseAddress) return _parseAddress(a);
+  const s = String(a || "").trim();
+  if (!s || s.length < 10) return null;
+  // return a dummy-like object only after ensureTonCore; callers that need real Address must await ensureTonCore first
+  try {
+    // last resort: try require-style not available; return null until loaded
+    return null;
+  } catch { return null; }
 }
 let createPayoutFn = null;
 async function loadPayoutModule() {
   if (createPayoutFn) return createPayoutFn;
+  await ensureTonCore();
   try {
     const mod = await import("./payout.js");
     createPayoutFn = mod.createPayout;
-    if (mod.parseAddress) {
-      // prefer payout parser if present
-    }
+    if (mod.parseAddress) _parseAddress = mod.parseAddress;
     console.log("payout module loaded");
     return createPayoutFn;
   } catch (e) {
@@ -959,10 +980,11 @@ app.post("/api/deposit/sync", authUser, async (req, res) => {
   const ok = await scanDeposits();
   res.json({ ok, balance: balanceOf(req.uid), error: ok ? void 0 : "chain lookup failed" });
 });
-app.post("/api/withdraw", authUser, (req, res) => {
+app.post("/api/withdraw", authUser, async (req, res) => {
   if (isBanned(req.uid)) return res.status(403).json({ error: "banned", banned: true });
   const { amount, toAddress, walletAddress } = req.body || {};
   const amt = Math.round(Number(amount) * 1e9) / 1e9;
+  await ensureTonCore();
   const addr = parseAddress(toAddress || walletAddress);
   if (!addr || !(amt > 0)) return res.status(400).json({ error: "Invalid address or amount" });
   const wc = loadDB().config;
@@ -1457,17 +1479,38 @@ async function setupTelegram() {
   }
 }
 
-app.listen(PORT, () => {
-  if (!BOT_TOKEN && !ALLOW_INSECURE) console.warn("WARNING: BOT_TOKEN is empty - every user request will be rejected (401)");
-  setInterval(scanDeposits, 45_000);
-  scanDeposits();
-  initPayout().then(() => setInterval(processWithdraws, 1e4));
-  setupTelegram();
-  ensureEvent();
-  housekeeping();
-  setInterval(housekeeping, 3e4);
-  if (ADMIN_SECRET === "change-me") console.warn("WARNING: ADMIN_SECRET is still the default - set a long random value in .env");
-  console.log("Espalls Arena backend :" + PORT);
-  console.log("Treasury", TREASURY);
-  maybeBot();
+// Health before anything heavy
+app.get("/", (_req, res) => res.json({ ok: true, service: "espalls-backend" }));
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    treasury: TREASURY,
+    phase: S.phase,
+    autoWithdraw: !!payout,
+    time: Date.now()
+  });
 });
+
+const server = app.listen(PORT, "0.0.0.0", () => {
+  console.log("Espalls Arena backend listening 0.0.0.0:" + PORT);
+  console.log("Treasury", TREASURY);
+  if (!BOT_TOKEN && !ALLOW_INSECURE) console.warn("WARNING: BOT_TOKEN is empty - every user request will be rejected (401)");
+  if (ADMIN_SECRET === "change-me") console.warn("WARNING: ADMIN_SECRET is still the default");
+
+  // defer heavy work so Railway healthcheck passes
+  setTimeout(() => {
+    try { ensureEvent(); } catch (e) { console.error("ensureEvent", e.message); }
+    try { housekeeping(); } catch (e) { console.error("housekeeping", e.message); }
+    setInterval(() => { try { housekeeping(); } catch {} }, 30_000);
+    setInterval(scanDeposits, 45_000);
+    setTimeout(() => scanDeposits().catch(() => {}), 5_000);
+    initPayout()
+      .then(() => setInterval(processWithdraws, 10_000))
+      .catch((e) => console.error("initPayout", e.message));
+    setupTelegram().catch(() => {});
+    try { maybeBot(); } catch {}
+  }, 1500);
+});
+
+server.on("error", (e) => console.error("server error", e));
+
