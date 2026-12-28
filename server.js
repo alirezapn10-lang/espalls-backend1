@@ -4,7 +4,28 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
-import { createPayout, parseAddress } from "./payout.js";
+import { Address as TonAddress } from "@ton/core";
+
+function parseAddress(a) {
+  try { return TonAddress.parse(String(a || "").trim()); } catch { return null; }
+}
+let createPayoutFn = null;
+async function loadPayoutModule() {
+  if (createPayoutFn) return createPayoutFn;
+  try {
+    const mod = await import("./payout.js");
+    createPayoutFn = mod.createPayout;
+    if (mod.parseAddress) {
+      // prefer payout parser if present
+    }
+    console.log("payout module loaded");
+    return createPayoutFn;
+  } catch (e) {
+    console.error("payout.js load failed — auto-withdraw OFF:", e.message);
+    return null;
+  }
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Prefer DB_PATH env (e.g. /data/db.json on Railway Volume). Fallback to local ./data
 let DB_FILE = process.env.DB_PATH
@@ -22,6 +43,8 @@ try {
   if (!fs.existsSync(DATA)) fs.mkdirSync(DATA, { recursive: true });
 }
 console.log("DB file:", DB_FILE);
+process.on("unhandledRejection", (e) => console.error("unhandledRejection", e));
+process.on("uncaughtException", (e) => console.error("uncaughtException", e));
 const now = () => Date.now();
 const toNano = (g) => Math.round(Number(g) * 1e9);
 const toGram = (n) => Number(n) / 1e9;
@@ -508,10 +531,13 @@ async function initPayout() {
     return;
   }
   try {
+    const createPayout = await loadPayoutModule();
+    if (!createPayout) return;
     payout = await createPayout({ mnemonic: process.env.TREASURY_MNEMONIC, treasury: TREASURY, tonapi: TONAPI, apiKey: process.env.TONAPI_KEY });
     console.log("Auto-withdraw ON, wallet", payout.address.toString({ bounceable: false }));
   } catch (e) {
     console.error("Auto-withdraw OFF:", e.message);
+    payout = null;
   }
 }
 function setWd(id, patch) {
