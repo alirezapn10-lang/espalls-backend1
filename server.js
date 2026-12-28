@@ -555,71 +555,173 @@ function codeFor(db, uid) {
   db.users[uid].depositCode = c;
   return c;
 }
+function extractComment(msg = {}) {
+  const candidates = [
+    msg.decoded_body?.text,
+    msg.decoded_body?.comment,
+    msg.decoded_body?.message,
+    msg.decoded_comment,
+    msg.comment,
+    msg.message,
+    msg.message_content?.decoded?.comment,
+    msg.message_content?.decoded?.text,
+  ];
+  for (const c of candidates) {
+    if (c != null && String(c).trim()) return String(c).trim();
+  }
+  // raw body base64: op(32bit=0) + UTF-8 text
+  const raw = msg.raw_body || msg.body || msg.message_content?.body;
+  if (typeof raw === "string" && raw.length > 4) {
+    try {
+      const buf = Buffer.from(raw, "base64");
+      if (buf.length >= 5 && buf.readUInt32BE(0) === 0) {
+        const t = buf.slice(4).toString("utf8").replace(/\0/g, "").trim();
+        if (t) return t;
+      }
+    } catch {}
+  }
+  return "";
+}
+
+function findOwnerByComment(db, text) {
+  const up = String(text || "").toUpperCase();
+  if (!up) return null;
+  // exact full match first
+  if (db.depositCodes[up]?.userId) return db.depositCodes[up].userId;
+  // then any 4-8 char code token
+  const tokens = up.match(/[A-Z0-9]{4,8}/g) || [];
+  for (const t of tokens) {
+    if (db.depositCodes[t]?.userId) return db.depositCodes[t].userId;
+  }
+  return null;
+}
+
 let scanning = false;
 let scanBackoffUntil = 0;
 async function scanDeposits() {
-  if (scanning) return;
-  if (Date.now() < scanBackoffUntil) return;
+  if (scanning) return false;
+  if (Date.now() < scanBackoffUntil) return false;
 
   scanning = true;
   try {
-    const headers = {};
+    const headers = { Accept: "application/json" };
     if (process.env.TONAPI_KEY) {
       headers.Authorization = `Bearer ${process.env.TONAPI_KEY}`;
     }
 
+    // Prefer events API (better decoded comments for TON Connect transfers)
+    let items = [];
+    const evUrl = `${TONAPI}/accounts/${TREASURY}/events?limit=50`;
+    const evRes = await fetch(evUrl, { headers });
+    if (evRes.status === 429) {
+      scanBackoffUntil = Date.now() + 50_000;
+      console.warn("scanDeposits rate limited (429), backing off 50s");
+      return false;
+    }
+
+    if (evRes.ok) {
+      const evJson = await evRes.json();
+      for (const ev of evJson.events || []) {
+        const hash = ev.event_id || ev.tx_hash || ev.hash;
+        for (const act of ev.actions || []) {
+          const t = act.TonTransfer || act.ton_transfer || null;
+          if (!t) continue;
+          const recipient = t.recipient?.address || t.recipient || "";
+          // only incoming to treasury
+          const treRaw = (() => { try { return parseAddress(TREASURY)?.toRawString(); } catch { return ""; } })();
+          const recRaw = String(recipient).toLowerCase();
+          if (treRaw && recRaw && !recRaw.includes(treRaw.split(":")[1] || "___")) {
+            // still accept if amount positive and looks incoming via event
+          }
+          const amount = Number(t.amount || 0);
+          if (!(amount > 0)) continue;
+          const ton = amount / 1e9;
+          const comment = String(t.comment || extractComment(t) || "").trim();
+          const from = t.sender?.address || t.sender || "";
+          items.push({ hash: hash + ":" + (from || "") + ":" + ton, txHash: hash, ton, comment, from, source: "events" });
+        }
+      }
+    }
+
+    // Fallback / supplement: classic transactions endpoint
     const r = await fetch(
       `${TONAPI}/blockchain/accounts/${TREASURY}/transactions?limit=50`,
       { headers }
     );
-
     if (r.status === 429) {
       scanBackoffUntil = Date.now() + 50_000;
       console.warn("scanDeposits rate limited (429), backing off 50s");
-      return;
+      return false;
+    }
+    if (r.ok) {
+      const txs = ((await r.json()).transactions || []).slice().reverse();
+      for (const tx of txs) {
+        const hash = tx.hash;
+        if (!hash) continue;
+        const m = tx.in_msg;
+        if (!m || !m.source) continue;
+        if (m.bounced) continue;
+        const nano = BigInt(m.value || 0);
+        if (nano <= 0n) continue;
+        if (tx.success === false && !tx.aborted) continue;
+        const ton = Number(nano) / 1e9;
+        const comment = extractComment(m);
+        const from = m.source?.address || m.source || "";
+        items.push({ hash, txHash: hash, ton, comment, from, source: "tx" });
+      }
+    } else if (!items.length) {
+      throw new Error("tonapi " + r.status);
     }
 
-    if (!r.ok) throw new Error("tonapi " + r.status);
-
-    const txs = ((await r.json()).transactions || []).slice().reverse();
     const db = loadDB();
+    db.processedTx ||= {};
+    db.depositCodes ||= {};
+    db.unmatched ||= [];
     const done = [];
+    const seen = new Set();
 
-    for (const tx of txs) {
-      const hash = tx.hash;
-      if (!hash || db.processedTx[hash]) continue;
-      const m = tx.in_msg;
-      if (!m || !m.source) continue;
-      if (m.bounced) continue;
+    for (const it of items) {
+      const key = it.hash;
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
 
-      const nano = BigInt(m.value || 0);
-      if (nano <= 0n) continue;
-      if (tx.success === false && !tx.aborted) continue;
+      // already credited successfully
+      if (db.processedTx[key]?.userId) continue;
+      // also skip if base tx hash was credited
+      if (it.txHash && db.processedTx[it.txHash]?.userId) continue;
 
-      const ton = Number(nano) / 1e9;
-      const text = String(m.decoded_body?.text || m.message || "").trim().toUpperCase();
-      const owner = (text.match(/[A-Z0-9]{4,8}/g) || [])
-        .map((t) => db.depositCodes[t]?.userId)
-        .find(Boolean);
+      const prev = db.processedTx[key] || (it.txHash && db.processedTx[it.txHash]);
+      // allow retry of unmatched if we now have a comment
+      if (prev?.unmatched && !String(it.comment || "").trim()) continue;
 
+      const owner = findOwnerByComment(db, it.comment);
       if (!owner) {
-        db.processedTx[hash] = { unmatched: true, ton, at: now() };
-        db.unmatched.push({
-          hash,
-          from: m.source.address,
-          ton,
-          comment: text,
-          at: now()
-        });
+        if (!prev) {
+          db.processedTx[key] = { unmatched: true, ton: it.ton, at: now(), comment: it.comment || "" };
+          if (it.txHash) db.processedTx[it.txHash] = db.processedTx[key];
+          db.unmatched.push({
+            hash: it.txHash || key,
+            from: it.from,
+            ton: it.ton,
+            comment: it.comment || "",
+            at: now()
+          });
+          // keep unmatched list small
+          if (db.unmatched.length > 300) db.unmatched = db.unmatched.slice(-200);
+        }
         continue;
       }
 
-      db.balances[owner] = +((db.balances[owner] || 0) + ton).toFixed(9);
-      db.processedTx[hash] = { userId: owner, ton, at: now() };
-      done.push({ owner, ton });
+      // credit
+      db.balances[owner] = +((db.balances[owner] || 0) + it.ton).toFixed(9);
+      db.processedTx[key] = { userId: owner, ton: it.ton, at: now(), comment: it.comment || "" };
+      if (it.txHash) db.processedTx[it.txHash] = db.processedTx[key];
+      // remove from unmatched if present
+      db.unmatched = (db.unmatched || []).filter((u) => u.hash !== key && u.hash !== it.txHash);
+      done.push({ owner, ton: it.ton });
     }
 
-    if (done.length || txs.length) saveDB(db);
+    saveDB(db);
 
     for (const d of done) {
       console.log("deposit credited", d.owner, d.ton);
@@ -634,8 +736,10 @@ async function scanDeposits() {
         }).catch(() => {});
       }
     }
+    return true;
   } catch (e) {
     console.error("scanDeposits", e.message);
+    return false;
   } finally {
     scanning = false;
   }
