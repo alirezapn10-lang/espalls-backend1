@@ -459,6 +459,23 @@ function authUser(req, res, next) {
   }
   res.status(401).json({ error: "unauthorized" });
 }
+
+const adminIds = () =>
+  String(process.env.ADMIN_TG_ID || "")
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean)
+    .map((id) => (id.startsWith("tg_") ? id : "tg_" + id));
+
+function authAdmin(req, res, next) {
+  const secret = req.headers["x-admin-secret"] || req.query?.secret;
+  if (secret && String(secret) === String(ADMIN_SECRET)) return next();
+  const u = verifyInitData(req.headers["x-tg-init"]);
+  if (u && adminIds().includes("tg_" + u.id)) return next();
+  if (ALLOW_INSECURE && req.headers["x-admin-secret"] === ADMIN_SECRET) return next();
+  return res.status(401).json({ error: "unauthorized" });
+}
+
 const monthKey = (t = now()) => new Date(t).toISOString().slice(0, 7);
 const maskName = (n) => { const c = Array.from(String(n || "Player")); return c.length > 4 ? c.slice(0, 2).join("") + "***" + c.slice(-2).join("") : c[0] + "***"; };
 const rankTop = (board, n) => Object.entries(board || {}).map(([uid, v]) => ({ uid, name: v.name, pts: +v.pts.toFixed(4), played: v.played, wagered: +v.wagered.toFixed(4) })).sort((a, b) => b.pts - a.pts).slice(0, n).map((x, i) => ({ rank: i + 1, ...x }));
