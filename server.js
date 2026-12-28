@@ -1030,6 +1030,9 @@ app.get("/api/me", authUser, (req, res) => {
 app.get("/api/arena", (req, res) => {
   res.json(view());
 });
+app.get("/api/arena/state", (req, res) => {
+  res.json(view());
+});
 
 app.get("/api/arena/stream", (req, res) => {
   res.setHeader("Content-Type", "text/event-stream");
