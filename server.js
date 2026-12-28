@@ -985,6 +985,105 @@ async function scanDeposits() {
   }
 }
 
+
+function broadcast() {
+  const data = `data: ${JSON.stringify(view())}\n\n`;
+  for (const res of [...watchers]) {
+    try { res.write(data); } catch { watchers.delete(res); }
+  }
+}
+
+// patch phase changes to broadcast — wrap later callbacks already call view via poll
+const _origStart = startCountdown;
+// keep simple: interval already? add light poll broadcast
+setInterval(() => {
+  if (watchers.size) broadcast();
+}, 1000);
+
+app.get("/api/me", authUser, (req, res) => {
+  const db = loadDB();
+  db.users[req.uid] ||= { name: req.uname, created: now() };
+  db.users[req.uid].name = req.uname;
+  if (db.balances[req.uid] == null) db.balances[req.uid] = 0;
+  saveDB(db);
+  const ban = banInfo(req.uid);
+  res.json({
+    ok: true,
+    userId: req.uid,
+    admin: adminIds().includes(req.uid),
+    balance: db.balances[req.uid],
+    banned: !!ban,
+    banReason: ban?.reason || null,
+    supportUrl: process.env.SUPPORT_URL || "https://t.me/",
+    wallet: db.wallets?.[req.uid] || null,
+    withdraw: {
+      open: db.config.withdrawOpen,
+      min: db.config.withdrawMin,
+      max: db.config.withdrawMax,
+      fee: WD_FEE,
+      autoMax: WD_AUTO_MAX,
+      auto: !!payout
+    }
+  });
+});
+
+app.get("/api/arena", (req, res) => {
+  res.json(view());
+});
+
+app.get("/api/arena/stream", (req, res) => {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+  res.write(`data: ${JSON.stringify(view())}\n\n`);
+  watchers.add(res);
+  req.on("close", () => watchers.delete(res));
+});
+
+app.post("/api/arena/join", authUser, (req, res) => {
+  try {
+    if (isBanned(req.uid)) return res.status(403).json({ error: "banned", banned: true });
+    const v = join(req.uid, req.uname, req.body?.amount, req.photo);
+    broadcast();
+    res.json({ ok: true, state: v, balance: balanceOf(req.uid) });
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message });
+  }
+});
+
+app.post("/api/arena/leave", authUser, (req, res) => {
+  try {
+    const v = leave(req.uid);
+    broadcast();
+    res.json({ ok: true, state: v, balance: balanceOf(req.uid) });
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message });
+  }
+});
+
+app.get("/api/leaderboard", (req, res) => {
+  const db = loadDB(), m = monthKey(), board = db.lb[m] || {};
+  const all = rankTop(board, 1e5);
+  const u = verifyInitData(req.headers["x-tg-init"]);
+  const me = u
+    ? all.find((x) => x.uid === "tg_" + u.id)
+    : ALLOW_INSECURE
+      ? all.find((x) => x.uid === req.headers["x-user-id"])
+      : null;
+  res.json({
+    month: m,
+    top: all.slice(0, 100).map(({ rank, uid, name, pts }) => ({
+      rank,
+      name: maskName(name),
+      pts,
+      photo: board[uid]?.photo || null
+    })),
+    me: me ? { rank: me.rank, pts: me.pts } : null
+  });
+});
+
+
 function depositInfo(req, res) {
   const db = loadDB();
   const code = codeFor(db, req.uid);
