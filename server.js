@@ -59,12 +59,17 @@ function balanceOf(uid) {
 }
 
 function isBanned(uid) {
+  const id = String(uid);
+  // Admins can never be banned
+  if (adminIds().includes(id)) return false;
   const db = loadDB();
-  return !!(db.bans && db.bans[String(uid)]);
+  return !!(db.bans && db.bans[id]);
 }
 function banInfo(uid) {
+  const id = String(uid);
+  if (adminIds().includes(id)) return null;
   const db = loadDB();
-  const b = db.bans && db.bans[String(uid)];
+  const b = db.bans && db.bans[id];
   if (!b) return null;
   return { banned: true, reason: b.reason || "Violation of rules", at: b.at || null };
 }
@@ -878,8 +883,18 @@ app.post("/api/admin/ban", authAdmin, (req, res) => {
   const ban = !!req.body?.ban;
   const reason = String(req.body?.reason || "Violation of community rules").slice(0, 200);
   if (!userId) return res.status(400).json({ error: "userId required" });
+  // Never allow banning admin accounts
+  if (ban && adminIds().includes(userId)) {
+    return res.status(400).json({ error: "Cannot ban admin account" });
+  }
   const db = loadDB();
   db.bans ||= {};
+  // If this user is admin, force-clear any existing ban
+  if (adminIds().includes(userId)) {
+    delete db.bans[userId];
+    saveDB(db);
+    return res.json({ ok: true, userId, banned: false, reason: null, note: "admin cannot be banned" });
+  }
   if (ban) {
     db.bans[userId] = { reason, at: now(), by: "admin" };
     note("ban", "Banned " + userId + " — " + reason);
