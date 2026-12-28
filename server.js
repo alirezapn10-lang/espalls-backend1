@@ -22,6 +22,7 @@ function loadDB() {
       withdraws: [],
       depositCodes: {},
       arena_rounds: [],
+      bans: {},
       config: { commissionArena: 5, arenaMinBet: 0.01, arenaMaxBet: 50, botEnabled: true, botAmount: 0.01 }
     };
     fs.writeFileSync(DB_FILE, JSON.stringify(init, null, 2));
@@ -39,6 +40,7 @@ function loadDB() {
   if (db.config.botAmount == null) db.config.botAmount = 0.01;
 
   db.unmatched ||= [];
+  db.bans ||= {};
   db.lb ||= {};
   db.lbClosed ||= {};
   db.notes ||= [];
@@ -54,6 +56,17 @@ function saveDB(db) {
 }
 function balanceOf(uid) {
   return loadDB().balances[String(uid)] || 0;
+}
+
+function isBanned(uid) {
+  const db = loadDB();
+  return !!(db.bans && db.bans[String(uid)]);
+}
+function banInfo(uid) {
+  const db = loadDB();
+  const b = db.bans && db.bans[String(uid)];
+  if (!b) return null;
+  return { banned: true, reason: b.reason || "Violation of rules", at: b.at || null };
 }
 function move(uid, deltaGram, reason) {
   const db = loadDB();
@@ -635,6 +648,7 @@ app.get("/api/arena/state", (req, res) => res.json(view()));
 app.get("/api/arena/live", (req, res) => res.json(view()));
 app.post("/api/arena/join", authUser, (req, res) => {
   try {
+    if (isBanned(req.uid)) return res.status(403).json({ error: "banned", banned: true });
     const v = join(req.uid, req.uname, req.body?.amount, req.photo);
     res.json({ ok: true, state: v, balance: balanceOf(req.uid) });
   } catch (e) {
@@ -655,7 +669,17 @@ app.get("/api/me", authUser, (req, res) => {
   db.users[req.uid].name = req.uname;
   if (db.balances[req.uid] == null) db.balances[req.uid] = 0;
   saveDB(db);
-  res.json({ ok: true, userId: req.uid, admin: adminIds().includes(req.uid), balance: db.balances[req.uid], withdraw: { open: db.config.withdrawOpen, min: db.config.withdrawMin, max: db.config.withdrawMax, fee: WD_FEE, autoMax: WD_AUTO_MAX, auto: !!payout } });
+  const ban = banInfo(req.uid);
+  res.json({
+    ok: true,
+    userId: req.uid,
+    admin: adminIds().includes(req.uid),
+    balance: db.balances[req.uid],
+    banned: !!ban,
+    banReason: ban?.reason || null,
+    supportUrl: process.env.SUPPORT_URL || "https://t.me/",
+    withdraw: { open: db.config.withdrawOpen, min: db.config.withdrawMin, max: db.config.withdrawMax, fee: WD_FEE, autoMax: WD_AUTO_MAX, auto: !!payout }
+  });
 });
 app.get("/api/leaderboard", (req, res) => {
   const db = loadDB(), m = monthKey(), board = db.lb[m] || {};
@@ -677,6 +701,7 @@ app.post("/api/deposit/sync", authUser, async (req, res) => {
   res.json({ ok, balance: balanceOf(req.uid), error: ok ? void 0 : "chain lookup failed" });
 });
 app.post("/api/withdraw", authUser, (req, res) => {
+  if (isBanned(req.uid)) return res.status(403).json({ error: "banned", banned: true });
   const { amount, toAddress } = req.body || {};
   const amt = Math.round(Number(amount) * 1e9) / 1e9;
   const addr = parseAddress(toAddress);
@@ -847,13 +872,35 @@ app.post("/api/admin/wipe-db", authAdmin, (req, res) => {
   res.json({ ok: true, wiped: true });
 });
 
+
+app.post("/api/admin/ban", authAdmin, (req, res) => {
+  const userId = String(req.body?.userId || "").trim();
+  const ban = !!req.body?.ban;
+  const reason = String(req.body?.reason || "Violation of community rules").slice(0, 200);
+  if (!userId) return res.status(400).json({ error: "userId required" });
+  const db = loadDB();
+  db.bans ||= {};
+  if (ban) {
+    db.bans[userId] = { reason, at: now(), by: "admin" };
+    note("ban", "Banned " + userId + " — " + reason);
+  } else {
+    delete db.bans[userId];
+    note("unban", "Unbanned " + userId);
+  }
+  saveDB(db);
+  res.json({ ok: true, userId, banned: ban, reason: ban ? reason : null });
+});
+
 app.get("/api/admin/users", authAdmin, (req, res) => {
   const db = loadDB();
+  db.bans ||= {};
   const items = Object.keys(db.users || {}).map((uid) => ({
     userId: uid,
     name: db.users[uid]?.name || uid,
     balance: db.balances[uid] || 0,
-    depositCode: db.users[uid]?.depositCode || null
+    depositCode: db.users[uid]?.depositCode || null,
+    banned: !!db.bans[uid],
+    banReason: db.bans[uid]?.reason || null
   })).sort((a, b) => b.balance - a.balance).slice(0, 200);
   res.json({ items, unmatched: (db.unmatched || []).slice(-30).reverse() });
 });
