@@ -7,11 +7,20 @@ import { fileURLToPath } from "url";
 import { createPayout, parseAddress } from "./payout.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Prefer DB_PATH env (e.g. /data/db.json on Railway Volume). Fallback to local ./data
-const DB_FILE = process.env.DB_PATH
+let DB_FILE = process.env.DB_PATH
   ? path.resolve(process.env.DB_PATH)
   : path.join(__dirname, "data", "db.json");
-const DATA = path.dirname(DB_FILE);
-if (!fs.existsSync(DATA)) fs.mkdirSync(DATA, { recursive: true });
+let DATA = path.dirname(DB_FILE);
+try {
+  if (!fs.existsSync(DATA)) fs.mkdirSync(DATA, { recursive: true });
+  // probe write
+  fs.accessSync(DATA, fs.constants.W_OK);
+} catch (e) {
+  console.warn("DB path not writable:", DB_FILE, e.message, "— falling back to ./data");
+  DATA = path.join(__dirname, "data");
+  DB_FILE = path.join(DATA, "db.json");
+  if (!fs.existsSync(DATA)) fs.mkdirSync(DATA, { recursive: true });
+}
 console.log("DB file:", DB_FILE);
 const now = () => Date.now();
 const toNano = (g) => Math.round(Number(g) * 1e9);
