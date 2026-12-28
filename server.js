@@ -43,6 +43,15 @@ function loadDB() {
   db.bans ||= {};
   db.wallets ||= {};
   db.walletToUser ||= {};
+  // Rebuild deposit code index from users (survives partial data loss)
+  for (const [uid, u] of Object.entries(db.users || {})) {
+    if (u && u.depositCode) {
+      db.depositCodes[String(u.depositCode).toUpperCase()] = { userId: uid, created: u.created || now() };
+    }
+  }
+  for (const [raw, uid] of Object.entries(db.walletToUser || {})) {
+    if (uid && !db.wallets[uid]) db.wallets[uid] = raw;
+  }
   db.lb ||= {};
   db.lbClosed ||= {};
   db.notes ||= [];
@@ -544,17 +553,27 @@ async function processWithdraws() {
     paying = false;
   }
 }
+function codeFromUid(uid) {
+  const hash = crypto.createHash("sha256").update("espalls-dep:" + String(uid)).digest();
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let c = "";
+  for (let i = 0; i < 6; i++) c += chars[hash[i] % chars.length];
+  return c;
+}
 function codeFor(db, uid) {
   db.users[uid] ||= { name: uid, created: now() };
-  if (db.users[uid].depositCode) return db.users[uid].depositCode;
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  let c;
-  do {
-    c = "";
-    for (let i = 0; i < 6; i++) c += chars[crypto.randomInt(chars.length)];
-  } while (db.depositCodes[c]);
-  db.depositCodes[c] = { userId: uid, created: now() };
+  // Prefer existing stored code (old random codes still work)
+  let c = db.users[uid].depositCode ? String(db.users[uid].depositCode).toUpperCase() : null;
+  if (!c) {
+    c = codeFromUid(uid);
+    // rare collision: append variation
+    let n = 0;
+    while (db.depositCodes[c] && db.depositCodes[c].userId !== uid && n < 10) {
+      c = codeFromUid(uid + ":" + (++n));
+    }
+  }
   db.users[uid].depositCode = c;
+  db.depositCodes[c] = { userId: uid, created: db.users[uid].created || now() };
   return c;
 }
 function extractComment(msg = {}) {
@@ -707,29 +726,27 @@ async function scanDeposits() {
       if (!key || seen.has(key)) continue;
       seen.add(key);
 
-      // already credited successfully
+      // only skip if already credited to a user
       if (db.processedTx[key]?.userId) continue;
-      // also skip if base tx hash was credited
       if (it.txHash && db.processedTx[it.txHash]?.userId) continue;
 
-      const prev = db.processedTx[key] || (it.txHash && db.processedTx[it.txHash]);
-      // allow retry of unmatched if we now have a comment
-      if (prev?.unmatched && !String(it.comment || "").trim()) continue;
-
+      // Always retry unmatched — codes/wallets may have been registered later
       const owner = findOwnerByComment(db, it.comment) || findOwnerBySender(db, it.from);
       if (!owner) {
-        if (!prev) {
-          db.processedTx[key] = { unmatched: true, ton: it.ton, at: now(), comment: it.comment || "" };
-          if (it.txHash) db.processedTx[it.txHash] = db.processedTx[key];
+        const h = it.txHash || key;
+        const already = (db.unmatched || []).some((u) => u.hash === h);
+        db.processedTx[key] = { unmatched: true, ton: it.ton, at: now(), comment: it.comment || "" };
+        if (it.txHash) db.processedTx[it.txHash] = db.processedTx[key];
+        if (!already) {
           db.unmatched.push({
-            hash: it.txHash || key,
+            hash: h,
             from: it.from,
             ton: it.ton,
             comment: it.comment || "",
             at: now()
           });
-          // keep unmatched list small
           if (db.unmatched.length > 300) db.unmatched = db.unmatched.slice(-200);
+          if (it.comment) console.log("unmatched deposit", it.ton, "comment=", it.comment);
         }
         continue;
       }
@@ -1043,6 +1060,27 @@ app.post("/api/wallet/connect", authUser, (req, res) => {
   res.json({ ok: true, address, credited, balance: db.balances[req.uid] || 0 });
 });
 
+app.post("/api/admin/rescan-deposits", authAdmin, async (req, res) => {
+  // clear unmatched locks so scanner retries everything
+  const db = loadDB();
+  let cleared = 0;
+  for (const [k, v] of Object.entries(db.processedTx || {})) {
+    if (v && v.unmatched && !v.userId) {
+      delete db.processedTx[k];
+      cleared++;
+    }
+  }
+  saveDB(db);
+  const ok = await scanDeposits();
+  const db2 = loadDB();
+  res.json({
+    ok,
+    cleared,
+    unmatched: (db2.unmatched || []).slice(-20).reverse(),
+    depositCodes: Object.keys(db2.depositCodes || {}).length
+  });
+});
+
 app.post("/api/admin/unmatched/credit", authAdmin, (req, res) => {
   const hash = String(req.body?.hash || "").trim();
   const userId = String(req.body?.userId || "").trim();
@@ -1072,6 +1110,15 @@ app.post("/api/admin/ban", authAdmin, (req, res) => {
   db.bans ||= {};
   db.wallets ||= {};
   db.walletToUser ||= {};
+  // Rebuild deposit code index from users (survives partial data loss)
+  for (const [uid, u] of Object.entries(db.users || {})) {
+    if (u && u.depositCode) {
+      db.depositCodes[String(u.depositCode).toUpperCase()] = { userId: uid, created: u.created || now() };
+    }
+  }
+  for (const [raw, uid] of Object.entries(db.walletToUser || {})) {
+    if (uid && !db.wallets[uid]) db.wallets[uid] = raw;
+  }
   // If this user is admin, force-clear any existing ban
   if (adminIds().includes(userId)) {
     delete db.bans[userId];
@@ -1094,6 +1141,15 @@ app.get("/api/admin/users", authAdmin, (req, res) => {
   db.bans ||= {};
   db.wallets ||= {};
   db.walletToUser ||= {};
+  // Rebuild deposit code index from users (survives partial data loss)
+  for (const [uid, u] of Object.entries(db.users || {})) {
+    if (u && u.depositCode) {
+      db.depositCodes[String(u.depositCode).toUpperCase()] = { userId: uid, created: u.created || now() };
+    }
+  }
+  for (const [raw, uid] of Object.entries(db.walletToUser || {})) {
+    if (uid && !db.wallets[uid]) db.wallets[uid] = raw;
+  }
   const items = Object.keys(db.users || {}).map((uid) => ({
     userId: uid,
     name: db.users[uid]?.name || uid,
