@@ -41,6 +41,8 @@ function loadDB() {
 
   db.unmatched ||= [];
   db.bans ||= {};
+  db.wallets ||= {};
+  db.walletToUser ||= {};
   db.lb ||= {};
   db.lbClosed ||= {};
   db.notes ||= [];
@@ -583,6 +585,26 @@ function extractComment(msg = {}) {
   return "";
 }
 
+
+function normAddr(a) {
+  try {
+    const addr = parseAddress(a);
+    if (!addr) return "";
+    return addr.toRawString().toLowerCase();
+  } catch {
+    return String(a || "").toLowerCase().replace(/^address</, "").replace(/>$/, "");
+  }
+}
+function findOwnerBySender(db, from) {
+  const raw = normAddr(from);
+  if (!raw) return null;
+  if (db.walletToUser && db.walletToUser[raw]) return db.walletToUser[raw];
+  // also try non-raw forms stored
+  for (const [k, uid] of Object.entries(db.walletToUser || {})) {
+    if (normAddr(k) === raw) return uid;
+  }
+  return null;
+}
 function findOwnerByComment(db, text) {
   const up = String(text || "").toUpperCase();
   if (!up) return null;
@@ -694,7 +716,7 @@ async function scanDeposits() {
       // allow retry of unmatched if we now have a comment
       if (prev?.unmatched && !String(it.comment || "").trim()) continue;
 
-      const owner = findOwnerByComment(db, it.comment);
+      const owner = findOwnerByComment(db, it.comment) || findOwnerBySender(db, it.from);
       if (!owner) {
         if (!prev) {
           db.processedTx[key] = { unmatched: true, ton: it.ton, at: now(), comment: it.comment || "" };
@@ -787,6 +809,7 @@ app.get("/api/me", authUser, (req, res) => {
     banned: !!ban,
     banReason: ban?.reason || null,
     supportUrl: process.env.SUPPORT_URL || "https://t.me/",
+    wallet: db.wallets?.[req.uid] || null,
     withdraw: { open: db.config.withdrawOpen, min: db.config.withdrawMin, max: db.config.withdrawMax, fee: WD_FEE, autoMax: WD_AUTO_MAX, auto: !!payout }
   });
 });
@@ -982,6 +1005,60 @@ app.post("/api/admin/wipe-db", authAdmin, (req, res) => {
 });
 
 
+
+app.post("/api/wallet/connect", authUser, (req, res) => {
+  const db = loadDB();
+  db.wallets ||= {};
+  db.walletToUser ||= {};
+  const address = req.body?.address ? String(req.body.address) : null;
+  // clear previous binding for this user
+  const prev = db.wallets[req.uid];
+  if (prev) {
+    const prevRaw = normAddr(prev);
+    if (db.walletToUser[prevRaw] === req.uid) delete db.walletToUser[prevRaw];
+  }
+  if (!address) {
+    delete db.wallets[req.uid];
+    saveDB(db);
+    return res.json({ ok: true, address: null });
+  }
+  const raw = normAddr(address);
+  if (!raw) return res.status(400).json({ error: "invalid address" });
+  // if another user has this wallet, reassign
+  db.walletToUser[raw] = req.uid;
+  db.wallets[req.uid] = address;
+  saveDB(db);
+  // try to credit any recent unmatched from this sender
+  let credited = 0;
+  db.unmatched = (db.unmatched || []).filter((u) => {
+    if (normAddr(u.from) !== raw) return true;
+    if (u.hash && db.processedTx[u.hash]?.userId) return false;
+    db.balances[req.uid] = +((db.balances[req.uid] || 0) + Number(u.ton || 0)).toFixed(9);
+    if (u.hash) db.processedTx[u.hash] = { userId: req.uid, ton: u.ton, at: now(), via: "wallet-bind" };
+    credited += 1;
+    console.log("deposit credited via wallet bind", req.uid, u.ton);
+    return false;
+  });
+  saveDB(db);
+  res.json({ ok: true, address, credited, balance: db.balances[req.uid] || 0 });
+});
+
+app.post("/api/admin/unmatched/credit", authAdmin, (req, res) => {
+  const hash = String(req.body?.hash || "").trim();
+  const userId = String(req.body?.userId || "").trim();
+  if (!hash || !userId) return res.status(400).json({ error: "hash and userId required" });
+  const db = loadDB();
+  const item = (db.unmatched || []).find((u) => u.hash === hash);
+  if (!item) return res.status(404).json({ error: "unmatched not found" });
+  if (db.processedTx[hash]?.userId) return res.status(400).json({ error: "already credited" });
+  db.balances[userId] = +((db.balances[userId] || 0) + Number(item.ton || 0)).toFixed(9);
+  db.processedTx[hash] = { userId, ton: item.ton, at: now(), via: "admin-unmatched" };
+  db.unmatched = db.unmatched.filter((u) => u.hash !== hash);
+  saveDB(db);
+  note("deposit", "Manual match " + item.ton + " -> " + userId);
+  res.json({ ok: true, userId, ton: item.ton, balance: db.balances[userId] });
+});
+
 app.post("/api/admin/ban", authAdmin, (req, res) => {
   const userId = String(req.body?.userId || "").trim();
   const ban = !!req.body?.ban;
@@ -993,6 +1070,8 @@ app.post("/api/admin/ban", authAdmin, (req, res) => {
   }
   const db = loadDB();
   db.bans ||= {};
+  db.wallets ||= {};
+  db.walletToUser ||= {};
   // If this user is admin, force-clear any existing ban
   if (adminIds().includes(userId)) {
     delete db.bans[userId];
@@ -1013,6 +1092,8 @@ app.post("/api/admin/ban", authAdmin, (req, res) => {
 app.get("/api/admin/users", authAdmin, (req, res) => {
   const db = loadDB();
   db.bans ||= {};
+  db.wallets ||= {};
+  db.walletToUser ||= {};
   const items = Object.keys(db.users || {}).map((uid) => ({
     userId: uid,
     name: db.users[uid]?.name || uid,
