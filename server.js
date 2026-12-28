@@ -834,9 +834,9 @@ app.post("/api/deposit/sync", authUser, async (req, res) => {
 });
 app.post("/api/withdraw", authUser, (req, res) => {
   if (isBanned(req.uid)) return res.status(403).json({ error: "banned", banned: true });
-  const { amount, toAddress } = req.body || {};
+  const { amount, toAddress, walletAddress } = req.body || {};
   const amt = Math.round(Number(amount) * 1e9) / 1e9;
-  const addr = parseAddress(toAddress);
+  const addr = parseAddress(toAddress || walletAddress);
   if (!addr || !(amt > 0)) return res.status(400).json({ error: "Invalid address or amount" });
   const wc = loadDB().config;
   if (!wc.withdrawOpen) return res.status(400).json({ error: "Withdrawals are temporarily closed" });
@@ -1104,11 +1104,29 @@ app.get("/api/admin/users", authAdmin, (req, res) => {
   })).sort((a, b) => b.balance - a.balance).slice(0, 200);
   res.json({ items, unmatched: (db.unmatched || []).slice(-30).reverse() });
 });
-app.get("/api/admin/dashboard", authAdmin, (req, res) => {
+app.get("/api/admin/dashboard", authAdmin, async (req, res) => {
   const db = loadDB(), ev = db.event, m = req.query.month && db.lb[req.query.month] ? req.query.month : monthKey();
+  const totalUserBalances = Object.values(db.balances || {}).reduce((a, b) => a + (Number(b) || 0), 0);
+  let treasuryTon = null;
+  try {
+    const headers = { Accept: "application/json" };
+    if (process.env.TONAPI_KEY) headers.Authorization = `Bearer ${process.env.TONAPI_KEY}`;
+    const tr = await fetch(`${TONAPI}/accounts/${TREASURY}`, { headers });
+    if (tr.ok) {
+      const tj = await tr.json();
+      treasuryTon = Number(tj.balance || 0) / 1e9;
+    }
+  } catch {}
+
   const q = ev ? qualifiedOf(ev) : [];
   res.json({
     now: now(),
+    treasury: {
+      address: TREASURY,
+      onChainTon: treasuryTon,
+      totalUserBalances: +totalUserBalances.toFixed(9),
+      difference: treasuryTon == null ? null : +(treasuryTon - totalUserBalances).toFixed(9)
+    },
     config: {
       commissionArena: db.config.commissionArena,
       arenaMinBet: db.config.arenaMinBet,
