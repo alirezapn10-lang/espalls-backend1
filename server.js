@@ -932,9 +932,23 @@ async function scanDeposits() {
     db.processedTx ||= {};
     db.depositCodes ||= {};
     db.unmatched ||= [];
-    // rebuild codes
-    for (const [uid, u] of Object.entries(db.users || {})) {
-      if (u?.depositCode) db.depositCodes[String(u.depositCode).toUpperCase()] = { userId: uid };
+    db.users ||= {};
+    db.balances ||= {};
+
+    // Rebuild FULL code map:
+    // 1) stored codes  2) deterministic codes for every known user
+    for (const [uid, u] of Object.entries(db.users)) {
+      if (u?.depositCode) {
+        db.depositCodes[String(u.depositCode).toUpperCase()] = { userId: uid };
+      }
+      try {
+        const det = codeFromUid(uid);
+        db.depositCodes[det] = { userId: uid };
+        // keep stored code if any, else set deterministic
+        if (!u.depositCode) {
+          u.depositCode = det;
+        }
+      } catch {}
     }
 
     const done = [];
@@ -945,13 +959,26 @@ async function scanDeposits() {
       if (!key || seen.has(key)) continue;
       seen.add(key);
 
+      // already credited
       if (db.processedTx[key]?.userId) continue;
 
-      const owner =
+      let owner =
         findOwnerByComment(db, it.comment) || findOwnerBySender(db, it.from);
+
+      // Extra: raw comment exact / trimmed tokens against ALL codes
+      if (!owner && it.comment) {
+        const up = String(it.comment).toUpperCase().replace(/[^A-Z0-9]/g, " ");
+        for (const tok of up.split(/\s+/).filter(Boolean)) {
+          if (db.depositCodes[tok]?.userId) {
+            owner = db.depositCodes[tok].userId;
+            break;
+          }
+        }
+      }
 
       if (!owner) {
         const already = (db.unmatched || []).some((u) => u.hash === key);
+        // do NOT freeze forever — mark unmatched but allow later credit if code appears
         db.processedTx[key] = {
           unmatched: true,
           ton: it.ton,
@@ -967,12 +994,13 @@ async function scanDeposits() {
             at: now()
           });
           if (db.unmatched.length > 300) db.unmatched = db.unmatched.slice(-200);
-          if (it.comment) console.log("unmatched deposit", it.ton, "comment=", it.comment);
         }
+        console.log("unmatched deposit", it.ton, "comment=", JSON.stringify(it.comment || ""), "from=", String(it.from || "").slice(0, 20));
         continue;
       }
 
-      db.balances[owner] = +((db.balances[owner] || 0) + it.ton).toFixed(9);
+      // credit
+      db.balances[owner] = +((db.balances[owner] || 0) + Number(it.ton)).toFixed(9);
       db.processedTx[key] = {
         userId: owner,
         ton: it.ton,
@@ -980,7 +1008,7 @@ async function scanDeposits() {
         comment: it.comment || ""
       };
       db.unmatched = (db.unmatched || []).filter((u) => u.hash !== key);
-      done.push({ owner, ton: it.ton });
+      done.push({ owner, ton: it.ton, comment: it.comment || "" });
     }
 
     saveDB(db);
@@ -1118,6 +1146,18 @@ function depositInfo(req, res) {
 app.post("/api/deposit/info", authUser, depositInfo);
 app.post("/api/deposit/code", authUser, depositInfo);
 app.post("/api/deposit/sync", authUser, async (req, res) => {
+  // unlock previous unmatched so scanner can credit if code now known
+  try {
+    const db = loadDB();
+    let n = 0;
+    for (const [k, v] of Object.entries(db.processedTx || {})) {
+      if (v && v.unmatched && !v.userId) {
+        delete db.processedTx[k];
+        n++;
+      }
+    }
+    if (n) saveDB(db);
+  } catch {}
   const ok = await scanDeposits();
   res.json({ ok, balance: balanceOf(req.uid), error: ok ? void 0 : "chain lookup failed" });
 });
@@ -1663,7 +1703,7 @@ const server = app.listen(PORT, "0.0.0.0", () => {
     try { ensureEvent(); } catch (e) { console.error("ensureEvent", e.message); }
     try { housekeeping(); } catch (e) { console.error("housekeeping", e.message); }
     setInterval(() => { try { housekeeping(); } catch {} }, 30_000);
-    setInterval(scanDeposits, 45_000);
+    setInterval(scanDeposits, 20_000);
     setTimeout(() => scanDeposits().catch(() => {}), 5_000);
     initPayout()
       .then(() => setInterval(processWithdraws, 3_000))
