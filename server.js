@@ -625,7 +625,11 @@ async function processWithdraws() {
     const w = db.withdraws
       .slice()
       .reverse()
-      .find((x) => x.status === "pending" && x.amount <= WD_AUTO_MAX);
+      .find((x) =>
+        x.status === "pending" &&
+        x.amount <= WD_AUTO_MAX &&
+        (!x.nextTryAt || x.nextTryAt <= now())
+      );
     if (!w) return;
 
     const amt = +(w.amount - WD_FEE).toFixed(9);
@@ -639,14 +643,24 @@ async function processWithdraws() {
       bal = await payout.balance();
     } catch (e) {
       console.warn("treasury balance check failed", e.message);
-      return;
+      try {
+        const alt = await readTreasuryTon();
+        if (alt.ton != null) bal = alt.ton;
+        else {
+          console.warn("no balance source — skip withdraw for now");
+          return;
+        }
+      } catch {
+        return;
+      }
     }
     if (bal < amt + 0.05) {
       console.warn("treasury balance too low for withdraw", w.id, "need", amt, "have", bal);
-      // leave pending — will retry when funded
+      setWd(w.id, { lastError: "treasury low: have " + bal.toFixed(4) + " need " + amt });
       return;
     }
 
+    await ensureTonCore();
     const to = parseAddress(w.toAddress);
     if (!to) {
       setWd(w.id, { status: "failed", lastError: "invalid toAddress" });
@@ -670,13 +684,21 @@ async function processWithdraws() {
     } catch (e) {
       console.error("withdraw error", w.id, e.message);
       const tries = (w.tries || 0) + 1;
-      if (e.definite || tries >= 5) {
+      // Only permanent fail on bad address / impossible amount — never on network
+      if (e.definite && /invalid toAddress|amount below fee/i.test(String(e.message))) {
         setWd(w.id, { status: "failed", tries, lastError: e.message });
         try { move(w.userId, w.amount, "withdraw_refund"); } catch {}
         tell(w.userId, `❌ Withdrawal failed. Balance refunded.`);
       } else {
-        // retry later
-        setWd(w.id, { status: "pending", tries, lastError: e.message, startedAt: now() });
+        // always keep pending for auto-retry (fully automatic)
+        setWd(w.id, {
+          status: "pending",
+          tries,
+          lastError: e.message,
+          startedAt: null,
+          nextTryAt: now() + Math.min(60_000, 3000 * tries)
+        });
+        console.warn("withdraw will auto-retry", w.id, "try", tries);
       }
     }
   } catch (e) {
@@ -1119,7 +1141,7 @@ app.post("/api/withdraw", authUser, async (req, res) => {
     const item = { id: "wd_" + now() + "_" + crypto.randomBytes(3).toString("hex"), userId: req.uid, amount: amt, toAddress: addr.toString({ bounceable: false }), status: "pending", created: now() };
     db.withdraws.unshift(item);
     saveDB(db);
-    setTimeout(processWithdraws, 100);
+    setTimeout(processWithdraws, 50);
     res.json({ ok: true, request: item, balance: balanceOf(req.uid), auto: !!payout && amt <= WD_AUTO_MAX });
   } catch (e) {
     res.status(400).json({ error: e.message });
@@ -1522,13 +1544,33 @@ app.post("/api/admin/notes/read", authAdmin, (req, res) => {
   res.json({ ok: true });
 });
 app.get("/api/admin/withdraws", authAdmin, (req, res) => res.json({ auto: !!payout, items: loadDB().withdraws.slice(0, 200) }));
-app.post("/api/admin/withdraws/:id", authAdmin, (req, res) => {
+app.post("/api/admin/withdraws/:id", authAdmin, async (req, res) => {
   const db = loadDB();
   const w = db.withdraws.find((x) => x.id === req.params.id);
   if (!w) return res.status(404).json({ error: "not found" });
   const a = req.body?.action;
-  if (a === "retry" && ["pending", "failed", "check"].includes(w.status)) w.status = "pending";
-  else if (a === "paid" && w.status !== "sent" && w.status !== "refunded") {
+  if (a === "retry" && ["pending", "failed", "check", "sending"].includes(w.status)) {
+    w.status = "pending";
+    w.tries = 0;
+    w.lastError = null;
+    w.startedAt = null;
+    saveDB(db);
+    // fire auto-send immediately
+    try {
+      await processWithdraws();
+    } catch (e) {
+      console.error("retry processWithdraws", e.message);
+    }
+    const w2 = loadDB().withdraws.find((x) => x.id === req.params.id);
+    return res.json({
+      ok: true,
+      item: w2,
+      auto: !!payout,
+      hint: w2?.status === "pending"
+        ? (w2?.lastError || "still pending — check treasury balance / auto-withdraw")
+        : w2?.status
+    });
+  } else if (a === "paid" && w.status !== "sent" && w.status !== "refunded") {
     w.status = "sent";
     w.manual = true;
     w.sentAt = now();
@@ -1624,7 +1666,7 @@ const server = app.listen(PORT, "0.0.0.0", () => {
     setInterval(scanDeposits, 45_000);
     setTimeout(() => scanDeposits().catch(() => {}), 5_000);
     initPayout()
-      .then(() => setInterval(processWithdraws, 10_000))
+      .then(() => setInterval(processWithdraws, 3_000))
       .catch((e) => console.error("initPayout", e.message));
     setupTelegram().catch(() => {});
     try { maybeBot(); } catch {}

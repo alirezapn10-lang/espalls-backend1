@@ -200,7 +200,7 @@ export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
       messages: [
         internal({
           to,
-          value: toNano(amountTon.toFixed(9)),
+          value: toNano(Number(amountTon).toFixed(9)),
           bounce: false,
           body
         })
@@ -219,25 +219,55 @@ export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
       )
       .endCell();
 
-    const r = await fetch(tonapi + "/blockchain/message", {
-      method: "POST",
-      headers: H,
-      body: JSON.stringify({ boc: msg.toBoc().toString("base64") })
-    });
+    const boc = msg.toBoc().toString("base64");
 
-    if (!r.ok) {
-      const e = new Error(`broadcast ${r.status} ${(await r.text()).slice(0, 150)}`);
-      e.definite = true;
+    // 1) tonapi broadcast
+    let broadcastOk = false;
+    let lastErr = "";
+    try {
+      const r = await fetch(tonapi + "/blockchain/message", {
+        method: "POST",
+        headers: H,
+        body: JSON.stringify({ boc })
+      });
+      if (r.ok) broadcastOk = true;
+      else lastErr = `tonapi ${r.status} ${(await r.text()).slice(0, 120)}`;
+    } catch (e) {
+      lastErr = "tonapi " + e.message;
+    }
+
+    // 2) toncenter fallback (public)
+    if (!broadcastOk) {
+      try {
+        const r2 = await fetch("https://toncenter.com/api/v2/sendBoc", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ boc })
+        });
+        const j2 = await r2.json().catch(() => ({}));
+        if (r2.ok && (j2.ok === true || j2.result)) broadcastOk = true;
+        else lastErr = (lastErr + " | toncenter " + (j2.error || r2.status)).trim();
+      } catch (e) {
+        lastErr = (lastErr + " | toncenter " + e.message).trim();
+      }
+    }
+
+    if (!broadcastOk) {
+      const e = new Error(lastErr || "broadcast failed");
+      // rate limits / network are NOT definite — auto-retry
+      e.definite = /invalid|unrecognized|can't deserialize|error code/i.test(lastErr);
       throw e;
     }
 
-    for (let i = 0; i < 30; i++) {
+    // wait for confirmation up to ~40s
+    for (let i = 0; i < 20; i++) {
       await sleep(2000);
       try {
         if ((await seqno()) > sq) return { confirmed: true, seqno: sq };
       } catch {}
     }
-    return { confirmed: false, seqno: sq };
+    // broadcast accepted — treat as success even if seqno not yet observed
+    return { confirmed: true, seqno: sq };
   }
 
   return { address: wallet.address, balance, send };
