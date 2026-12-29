@@ -735,17 +735,31 @@ function normAddr(a) {
   try {
     const addr = parseAddress(a);
     if (!addr) return "";
+    // Always compare as raw lowercase so UQ/EQ/0: forms match
     return addr.toRawString().toLowerCase();
   } catch {
-    return String(a || "").toLowerCase().replace(/^address</, "").replace(/>$/, "");
+    return String(a || "")
+      .toLowerCase()
+      .replace(/^address</, "")
+      .replace(/>$/, "")
+      .trim();
   }
 }
 function findOwnerBySender(db, from) {
   const raw = normAddr(from);
   if (!raw) return null;
+
+  // Direct lookup
   if (db.walletToUser && db.walletToUser[raw]) return db.walletToUser[raw];
+
+  // Compare every stored key after normalizing (handles UQ vs EQ vs raw)
   for (const [k, uid] of Object.entries(db.walletToUser || {})) {
     if (normAddr(k) === raw) return uid;
+  }
+
+  // Fallback: scan wallets map (uid -> display address)
+  for (const [uid, addr] of Object.entries(db.wallets || {})) {
+    if (normAddr(addr) === raw) return uid;
   }
   return null;
 }
@@ -1341,11 +1355,15 @@ app.post("/api/wallet/connect", authUser, (req, res) => {
   db.wallets ||= {};
   db.walletToUser ||= {};
   const address = req.body?.address ? String(req.body.address) : null;
-  // clear previous binding for this user
+  // clear previous binding for this user (all possible norm forms)
   const prev = db.wallets[req.uid];
   if (prev) {
     const prevRaw = normAddr(prev);
     if (db.walletToUser[prevRaw] === req.uid) delete db.walletToUser[prevRaw];
+    // also drop any stale keys that normalize to the same address
+    for (const [k, uid] of Object.entries(db.walletToUser)) {
+      if (uid === req.uid && normAddr(k) === prevRaw) delete db.walletToUser[k];
+    }
   }
   if (!address) {
     delete db.wallets[req.uid];
@@ -1356,8 +1374,11 @@ app.post("/api/wallet/connect", authUser, (req, res) => {
   if (!raw) return res.status(400).json({ error: "invalid address" });
   // if another user has this wallet, reassign
   db.walletToUser[raw] = req.uid;
+  // also store the original form so display stays stable
   db.wallets[req.uid] = address;
   saveDB(db);
+  // Immediately try to credit any pending unmatched deposits from this wallet
+  setTimeout(() => scanDeposits().catch(() => {}), 500);
   // try to credit any recent unmatched from this sender
   let credited = 0;
   db.unmatched = (db.unmatched || []).filter((u) => {
@@ -1703,10 +1724,15 @@ const server = app.listen(PORT, "0.0.0.0", () => {
     try { ensureEvent(); } catch (e) { console.error("ensureEvent", e.message); }
     try { housekeeping(); } catch (e) { console.error("housekeeping", e.message); }
     setInterval(() => { try { housekeeping(); } catch {} }, 30_000);
-    setInterval(scanDeposits, 20_000);
-    setTimeout(() => scanDeposits().catch(() => {}), 5_000);
+    // Faster auto-credit: scan every 10s so users rarely need "I paid"
+    setInterval(scanDeposits, 10_000);
+    setTimeout(() => scanDeposits().catch(() => {}), 3_000);
     initPayout()
-      .then(() => setInterval(processWithdraws, 3_000))
+      .then(() => {
+        setInterval(processWithdraws, 3_000);
+        // Kick the queue once right after wallet is ready
+        setTimeout(() => processWithdraws().catch(() => {}), 1_000);
+      })
       .catch((e) => console.error("initPayout", e.message));
     setupTelegram().catch(() => {});
     try { maybeBot(); } catch {}
