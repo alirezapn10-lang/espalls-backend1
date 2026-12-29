@@ -183,9 +183,67 @@ export async function createPayout({ mnemonic, treasury, tonapi, apiKey }) {
     return r.json();
   };
 
+  // Prefer friendly non-bounceable; tonapi accepts both
+  const friendly = wallet.address.toString({ bounceable: false, urlSafe: true });
   const raw = wallet.address.toRawString();
-  const seqno = async () => Number((await get(`/wallets/${raw}/seqno`)).seqno || 0);
-  const balance = async () => Number((await get(`/accounts/${raw}`)).balance) / 1e9;
+
+  // tonapi path is /wallet/ (singular), NOT /wallets/
+  const seqno = async () => {
+    // 1) tonapi /wallet/{addr}/seqno
+    try {
+      const j = await get(`/wallet/${encodeURIComponent(friendly)}/seqno`);
+      if (j.seqno != null) return Number(j.seqno);
+    } catch {}
+    try {
+      const j = await get(`/wallet/${encodeURIComponent(raw)}/seqno`);
+      if (j.seqno != null) return Number(j.seqno);
+    } catch {}
+    // 2) tonapi run method
+    try {
+      const j = await get(`/blockchain/accounts/${encodeURIComponent(raw)}/methods/seqno`);
+      if (j.decoded?.state != null) return Number(j.decoded.state);
+      if (j.decoded?.seqno != null) return Number(j.decoded.seqno);
+      const n = j.stack?.[0]?.num;
+      if (n != null) return parseInt(String(n), 16) || Number(n) || 0;
+    } catch {}
+    // 3) toncenter public
+    try {
+      const r = await fetch(
+        "https://toncenter.com/api/v2/runGetMethod?address=" +
+          encodeURIComponent(friendly) +
+          "&method=seqno&stack=[]"
+      );
+      const j = await r.json();
+      if (j.ok && j.result?.stack?.[0]) {
+        const cell = j.result.stack[0];
+        // ["num", "0x..."]
+        if (Array.isArray(cell) && cell[1] != null) {
+          return parseInt(String(cell[1]), 16) || Number(cell[1]) || 0;
+        }
+      }
+    } catch {}
+    throw new Error("seqno unavailable for " + friendly);
+  };
+
+  const balance = async () => {
+    try {
+      const j = await get(`/accounts/${encodeURIComponent(friendly)}`);
+      if (j.balance != null) return Number(j.balance) / 1e9;
+    } catch {}
+    try {
+      const j = await get(`/accounts/${encodeURIComponent(raw)}`);
+      if (j.balance != null) return Number(j.balance) / 1e9;
+    } catch {}
+    try {
+      const r = await fetch(
+        "https://toncenter.com/api/v2/getAddressBalance?address=" +
+          encodeURIComponent(friendly)
+      );
+      const j = await r.json();
+      if (j.ok || j.result != null) return Number(j.result || 0) / 1e9;
+    } catch {}
+    throw new Error("balance unavailable for " + friendly);
+  };
 
   async function send(to, amountTon, comment) {
     const sq = await seqno();
