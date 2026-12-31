@@ -476,9 +476,86 @@ function authAdmin(req, res, next) {
   return res.status(401).json({ error: "unauthorized" });
 }
 
-const monthKey = (t = now()) => new Date(t).toISOString().slice(0, 7);
 const maskName = (n) => { const c = Array.from(String(n || "Player")); return c.length > 4 ? c.slice(0, 2).join("") + "***" + c.slice(-2).join("") : c[0] + "***"; };
 const rankTop = (board, n) => Object.entries(board || {}).map(([uid, v]) => ({ uid, name: v.name, pts: +v.pts.toFixed(4), played: v.played, wagered: +v.wagered.toFixed(4) })).sort((a, b) => b.pts - a.pts).slice(0, n).map((x, i) => ({ rank: i + 1, ...x }));
+
+/** Leaderboard period length in days (admin-configurable). Default 30. */
+function lbDays() {
+  const d = Number(loadDB().config?.lbDays);
+  return Number.isFinite(d) && d >= 1 ? Math.min(365, Math.floor(d)) : 30;
+}
+function periodLabel(startedAt, days) {
+  const s = new Date(startedAt);
+  const e = new Date(startedAt + days * 864e5);
+  const f = (d) => d.toISOString().slice(0, 10);
+  return `${f(s)} → ${f(e)} (${days}روز)`;
+}
+/** Ensure current open period exists; returns { id, startedAt, endsAt, days, label }. */
+function ensureLbPeriod(db = loadDB()) {
+  db.config ||= {};
+  const days = lbDays();
+  let p = db.config.lbCurrent;
+  if (!p || !p.id || !p.startedAt || !p.endsAt) {
+    const startedAt = now();
+    p = {
+      id: "lb_" + startedAt,
+      startedAt,
+      endsAt: startedAt + days * 864e5,
+      days
+    };
+    db.config.lbCurrent = p;
+    saveDB(db);
+  }
+  // if admin changed days mid-period, keep endsAt based on startedAt + new days
+  // (only extend/shorten remaining; do not rewrite id)
+  if (Number(p.days) !== days) {
+    p.days = days;
+    p.endsAt = p.startedAt + days * 864e5;
+    db.config.lbCurrent = p;
+    saveDB(db);
+  }
+  return { ...p, label: periodLabel(p.startedAt, p.days || days) };
+}
+/** Active period key for scoring. */
+function lbKey(db = loadDB()) {
+  return ensureLbPeriod(db).id;
+}
+/** Close current period (top3) and open a fresh one. */
+function rotateLbPeriod(db = loadDB(), reason = "auto") {
+  const cur = ensureLbPeriod(db);
+  const board = db.lb[cur.id] || {};
+  const top3 = rankTop(board, 3);
+  if (!db.lbClosed[cur.id]) {
+    db.lbClosed[cur.id] = {
+      id: cur.id,
+      month: cur.label, // keep field name for old admin UI
+      label: cur.label,
+      days: cur.days || lbDays(),
+      startedAt: cur.startedAt,
+      endsAt: cur.endsAt,
+      top3,
+      closedAt: now(),
+      reason
+    };
+    note(
+      "leaderboard",
+      `🏆 لیدربرد تمام شد (${cur.label}). ` +
+        (top3.map((t) => `#${t.rank} ${t.name} (${t.uid}) ${t.pts} pts`).join(" | ") || "بدون بازیکن")
+    );
+  }
+  const startedAt = now();
+  const days = lbDays();
+  db.config.lbCurrent = {
+    id: "lb_" + startedAt,
+    startedAt,
+    endsAt: startedAt + days * 864e5,
+    days
+  };
+  saveDB(db);
+  return db.config.lbCurrent;
+}
+// legacy alias used in a few places
+const monthKey = () => lbKey();
 function note(type, text) {
   const db = loadDB();
   db.notes.unshift({ id: "n_" + now() + "_" + crypto.randomBytes(2).toString("hex"), type, text, at: now(), read: false });
@@ -508,7 +585,10 @@ function ensureEvent() {
 }
 const qualifiedOf = (ev) => Object.entries(ev.users || {}).filter(([, u]) => u.rounds >= ev.minRounds).map(([uid, u]) => ({ uid, name: u.name, rounds: u.rounds, wagered: +u.wagered.toFixed(4) })).sort((a, b) => b.rounds - a.rounds || b.wagered - a.wagered);
 function recordRound(w) {
-  const db = loadDB(), board = db.lb[monthKey()] ||= {}, ev = db.event;
+  const db = loadDB();
+  const key = lbKey(db);
+  const board = db.lb[key] ||= {};
+  const ev = db.event;
   const evOn = ev && ev.status === "running" && now() >= ev.startedAt && now() < ev.endsAt;
   for (const e of S.entries) {
     if (e.uid === BOT) continue;
@@ -545,14 +625,29 @@ function finishEvent() {
 }
 function housekeeping() {
   try {
-    const db = loadDB(), cur = monthKey();
-    for (const m of Object.keys(db.lb)) {
-      if (m < cur && !db.lbClosed[m]) {
-        const top3 = rankTop(db.lb[m], 3);
-        db.lbClosed[m] = { month: m, top3, closedAt: now() };
-        saveDB(db);
-        note("leaderboard", `🏆 Leaderboard ${m} finished. ` + (top3.map((t) => `#${t.rank} ${t.name} (${t.uid}) ${t.pts} pts`).join(" | ") || "no players"));
-      }
+    const db = loadDB();
+    const cur = ensureLbPeriod(db);
+    // Close period when time is up
+    if (now() >= cur.endsAt) {
+      rotateLbPeriod(db, "auto");
+    }
+    // Also close any old open boards that are not the current id and not already closed
+    const currentId = db.config.lbCurrent?.id;
+    for (const id of Object.keys(db.lb || {})) {
+      if (id === currentId) continue;
+      if (db.lbClosed[id]) continue;
+      // legacy month keys like "2026-12" or previous period ids
+      const top3 = rankTop(db.lb[id], 3);
+      db.lbClosed[id] = {
+        id,
+        month: id,
+        label: id,
+        top3,
+        closedAt: now(),
+        reason: "legacy-close"
+      };
+      saveDB(db);
+      note("leaderboard", `🏆 لیدربرد ${id} بسته شد. ` + (top3.map((t) => `#${t.rank} ${t.name} ${t.pts} pts`).join(" | ") || "بدون بازیکن"));
     }
     if (db.event && db.event.status === "running" && now() >= db.event.endsAt) finishEvent();
   } catch (e) {
@@ -1130,7 +1225,10 @@ app.post("/api/arena/leave", authUser, (req, res) => {
 });
 
 app.get("/api/leaderboard", (req, res) => {
-  const db = loadDB(), m = monthKey(), board = db.lb[m] || {};
+  const db = loadDB();
+  const period = ensureLbPeriod(db);
+  const m = period.id;
+  const board = db.lb[m] || {};
   const all = rankTop(board, 1e5);
   const u = verifyInitData(req.headers["x-tg-init"]);
   const me = u
@@ -1139,7 +1237,15 @@ app.get("/api/leaderboard", (req, res) => {
       ? all.find((x) => x.uid === req.headers["x-user-id"])
       : null;
   res.json({
-    month: m,
+    month: period.label, // keep field for old clients
+    period: {
+      id: period.id,
+      label: period.label,
+      days: period.days || lbDays(),
+      startedAt: period.startedAt,
+      endsAt: period.endsAt,
+      remainingMs: Math.max(0, period.endsAt - now())
+    },
     top: all.slice(0, 100).map(({ rank, uid, name, pts }) => ({
       rank,
       name: maskName(name),
@@ -1495,13 +1601,19 @@ app.get("/api/admin/users", authAdmin, (req, res) => {
   res.json({ items, unmatched: (db.unmatched || []).slice(-30).reverse() });
 });
 app.get("/api/admin/dashboard", authAdmin, async (req, res) => {
-  const db = loadDB(), ev = db.event, m = req.query.month && db.lb[req.query.month] ? req.query.month : monthKey();
+  const db = loadDB(), ev = db.event;
+  const period = ensureLbPeriod(db);
+  const m = req.query.month && db.lb[req.query.month] ? req.query.month : period.id;
   const totalUserBalances = Object.values(db.balances || {}).reduce((a, b) => a + (Number(b) || 0), 0);
   const balInfo = await readTreasuryTon();
   const treasuryTon = balInfo.ton;
   const treasuryErr = balInfo.err;
 
   const q = ev ? qualifiedOf(ev) : [];
+  const periodMeta = m === period.id
+    ? period
+    : { id: m, label: db.lbClosed[m]?.label || m, days: db.lbClosed[m]?.days, startedAt: db.lbClosed[m]?.startedAt, endsAt: db.lbClosed[m]?.endsAt };
+
   res.json({
     now: now(),
     treasury: {
@@ -1524,12 +1636,21 @@ app.get("/api/admin/dashboard", authAdmin, async (req, res) => {
       withdrawMax: db.config.withdrawMax,
       withdrawFee: WD_FEE,
       autoMax: WD_AUTO_MAX,
-      autoWithdraw: !!payout
+      autoWithdraw: !!payout,
+      lbDays: lbDays(),
+      lbCurrent: period
     },
     notes: db.notes.slice(0, 40),
     withdraws: db.withdraws.slice(0, 100),
-    leaderboard: { month: m, months: Object.keys(db.lb).sort().reverse(), top: rankTop(db.lb[m], 100) },
-    leaderboardResults: Object.values(db.lbClosed).sort((a, b) => a.month < b.month ? 1 : -1),
+    leaderboard: {
+      month: periodMeta.label || m,
+      periodId: m,
+      period: periodMeta,
+      days: lbDays(),
+      months: Object.keys(db.lb).sort().reverse(),
+      top: rankTop(db.lb[m], 100)
+    },
+    leaderboardResults: Object.values(db.lbClosed).sort((a, b) => (b.closedAt || 0) - (a.closedAt || 0)),
     event: ev ? {
       id: ev.id,
       status: ev.status,
@@ -1557,7 +1678,7 @@ app.post("/api/admin/config", authAdmin, (req, res) => {
     c[k] = x;
     return true;
   };
-  const ok = set("commissionArena", d.commissionArena, 0, 50) && set("arenaMinBet", d.arenaMinBet, 0.01, 1e5) && set("arenaMaxBet", d.arenaMaxBet, 0.01, 1e5) && set("withdrawMin", d.withdrawMin, 0.01, 1e9) && set("withdrawMax", d.withdrawMax, 0.01, 1e9);
+  const ok = set("commissionArena", d.commissionArena, 0, 50) && set("arenaMinBet", d.arenaMinBet, 0.01, 1e5) && set("arenaMaxBet", d.arenaMaxBet, 0.01, 1e5) && set("withdrawMin", d.withdrawMin, 0.01, 1e9) && set("withdrawMax", d.withdrawMax, 0.01, 1e9) && set("lbDays", d.lbDays, 1, 365);
   if (!ok) return res.status(400).json({ error: "Invalid value" });
   if (d.withdrawOpen != null) c.withdrawOpen = !!d.withdrawOpen;
   if (c.withdrawMax < c.withdrawMin) return res.status(400).json({ error: "Max withdraw is below min" });
@@ -1574,9 +1695,31 @@ app.post("/api/admin/config", authAdmin, (req, res) => {
     S.botAmount = Math.max(0.01, Number(d.botAmount) || 0.01);
     c.botAmount = S.botAmount;
   }
+  // Apply new period length to current open period end time
+  if (d.lbDays != null) {
+    const p = ensureLbPeriod(db);
+    p.days = lbDays();
+    p.endsAt = p.startedAt + p.days * 864e5;
+    c.lbCurrent = p;
+  }
   saveDB(db);
   maybeBot();
-  res.json({ ok: true, botEnabled: S.botOn, botAmount: S.botAmount });
+  res.json({ ok: true, botEnabled: S.botOn, botAmount: S.botAmount, lbDays: lbDays(), lbCurrent: db.config.lbCurrent });
+});
+// Force-close current leaderboard and start a new period now
+app.post("/api/admin/leaderboard/rotate", authAdmin, (req, res) => {
+  const db = loadDB();
+  if (req.body?.days != null) {
+    const d = Math.floor(Number(req.body.days));
+    if (Number.isFinite(d) && d >= 1 && d <= 365) db.config.lbDays = d;
+  }
+  const next = rotateLbPeriod(db, "admin");
+  res.json({
+    ok: true,
+    closed: Object.values(db.lbClosed).slice(-1)[0] || null,
+    current: { ...next, label: periodLabel(next.startedAt, next.days || lbDays()) },
+    lbDays: lbDays()
+  });
 });
 app.post("/api/admin/event", authAdmin, (req, res) => {
   const a = req.body?.action, db = loadDB();
